@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import { Activity, Box, FileClock, Heart, KeyRound, LogOut, Server, Sparkles } from "lucide-preact";
+import { Activity, Bell, Box, FileClock, Heart, KeyRound, LogOut, Server, Sparkles } from "lucide-preact";
 import {
   api,
   ApiErr,
@@ -15,9 +15,10 @@ import { Dashboard } from "./components/Dashboard";
 import { Containers } from "./components/Containers";
 import { Audit } from "./components/Audit";
 import { AiSettings } from "./components/AiSettings";
+import { Alerts } from "./components/Alerts";
 import { PasswordModal } from "./components/PasswordModal";
 
-type Tab = "dashboard" | "containers" | "audit" | "settings";
+type Tab = "dashboard" | "containers" | "alerts" | "audit" | "settings";
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
@@ -115,6 +116,7 @@ export function App() {
                 [
                   ["dashboard", "Tổng quan", Activity],
                   ["containers", "Container", Box],
+                  ["alerts", "Cảnh báo", Bell],
                   ["audit", "Nhật ký", FileClock],
                   ["settings", "Cài đặt AI", Sparkles],
                 ] as const
@@ -189,6 +191,7 @@ export function App() {
             onOpenAiSettings={() => setTab("settings")}
           />
         )}
+        {tab === "alerts" && <Alerts />}
         {tab === "audit" && <Audit />}
         {tab === "settings" && <AiSettings />}
       </main>

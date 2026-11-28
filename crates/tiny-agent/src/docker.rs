@@ -2,16 +2,17 @@
 //!
 //! Wraps bollard and converts its models into small, serializable views.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
 use bollard::container::LogOutput;
 use bollard::models::{
-    ContainerInspectResponse, ContainerMemoryStats, ContainerSummary, PortSummary,
+    ContainerInspectResponse, ContainerMemoryStats, ContainerSummary, EventMessage, PortSummary,
 };
 use bollard::query_parameters::{
-    ListContainersOptionsBuilder, LogsOptionsBuilder, RestartContainerOptionsBuilder,
-    StatsOptionsBuilder, StopContainerOptionsBuilder,
+    EventsOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
+    RestartContainerOptionsBuilder, StatsOptionsBuilder, StopContainerOptionsBuilder,
 };
 use bollard::Docker;
 use futures_util::future::join_all;
@@ -374,6 +375,20 @@ impl DockerService {
     pub async fn ping(&self) -> Result<(), DockerError> {
         self.client()?.ping().await?;
         Ok(())
+    }
+
+    pub fn events_stream(
+        &self,
+    ) -> Result<
+        impl futures_util::Stream<Item = Result<EventMessage, bollard::errors::Error>>,
+        DockerError,
+    > {
+        let filters = HashMap::from([
+            ("type", vec!["container"]),
+            ("event", vec!["die", "oom", "start"]),
+        ]);
+        let opts = EventsOptionsBuilder::new().filters(&filters).build();
+        Ok(self.client()?.events(Some(opts)))
     }
 
     pub async fn list(&self, with_memory: bool) -> Result<Vec<ContainerView>, DockerError> {

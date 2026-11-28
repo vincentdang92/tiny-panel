@@ -1,6 +1,7 @@
 //! `tiny` — TinyPanel agent and CLI.
 
 mod ai;
+mod alerts;
 mod auth;
 mod cli;
 mod commands;

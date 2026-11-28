@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
@@ -6,6 +7,15 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "tiny", version, about)]
 pub struct Cli {
+    /// Thư mục dữ liệu (SQLite, mật khẩu khởi tạo)
+    #[arg(
+        long,
+        global = true,
+        env = "TINY_DATA_DIR",
+        default_value = "/var/lib/tinypanel"
+    )]
+    pub data_dir: PathBuf,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -20,6 +30,9 @@ pub enum Command {
         /// Cho phép thêm Host/Origin (vd: domain của panel). Lặp lại được.
         #[arg(long = "allow-host")]
         allow_hosts: Vec<String>,
+        /// Đặt cookie `Secure` (bật khi panel chạy sau HTTPS)
+        #[arg(long)]
+        secure_cookie: bool,
     },
     /// Tóm tắt tình trạng VPS và container
     Status,
@@ -46,8 +59,15 @@ pub enum Command {
         #[command(subcommand)]
         cmd: DomainCmd,
     },
-    /// Đặt lại mật khẩu admin
-    ResetPassword,
+    /// Đặt lại mật khẩu admin (huỷ mọi phiên đăng nhập)
+    ResetPassword {
+        /// Đổi luôn tên đăng nhập
+        #[arg(long)]
+        username: Option<String>,
+        /// Đọc mật khẩu mới từ stdin thay vì sinh ngẫu nhiên
+        #[arg(long)]
+        password_stdin: bool,
+    },
     /// Gỡ TinyPanel khỏi VPS
     Uninstall,
     /// In phiên bản

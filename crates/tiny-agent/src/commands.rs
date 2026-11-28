@@ -1,13 +1,104 @@
-//! CLI commands that run locally (no HTTP): `tiny status`, `tiny logs`.
+//! CLI commands that run locally (no HTTP): `tiny status`, `tiny logs`,
+//! `tiny reset-password`, plus first-run admin bootstrap.
 
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use sysinfo::System;
 use tiny_core::format::{human_bytes, human_duration_vi, percent};
 
+use crate::auth::{self, DEFAULT_ADMIN};
 use crate::docker::{ContainerView, DockerService};
 use crate::metrics::{Sampler, Snapshot};
+use crate::store::{set_mode, Db};
+
+pub const INITIAL_PASSWORD_FILE: &str = "initial-admin-password";
+
+/// First run: create the admin with a random password written to a 0600 file
+/// in the data dir (the installer prints it once). Never logs the password.
+pub fn ensure_admin(db: &Db, data_dir: &Path) -> Result<()> {
+    if db.get_admin()?.is_some() {
+        return Ok(());
+    }
+    let password = auth::generate_password()?;
+    db.set_admin(DEFAULT_ADMIN, &auth::hash_password(&password)?)?;
+    let path = data_dir.join(INITIAL_PASSWORD_FILE);
+    std::fs::write(
+        &path,
+        format!("username: {DEFAULT_ADMIN}\npassword: {password}\n"),
+    )?;
+    set_mode(&path, 0o600).ok();
+    db.audit_best_effort("system", "admin_created", Some(DEFAULT_ADMIN), None);
+    tracing::warn!(
+        "đã tạo tài khoản admin; xem mật khẩu bằng: sudo cat {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Deleted once the admin sets their own password.
+pub fn remove_initial_password(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join(INITIAL_PASSWORD_FILE));
+}
+
+fn valid_username(u: &str) -> bool {
+    (1..=64).contains(&u.len())
+        && u.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Returns `(username, generated password if any, revoked session count)`.
+pub fn reset_password_in(
+    data_dir: &Path,
+    username: Option<String>,
+    provided: Option<String>,
+) -> Result<(String, Option<String>, usize)> {
+    let db = Db::open_in_dir(data_dir)?;
+    let username = username
+        .or_else(|| db.get_admin().ok().flatten().map(|a| a.username))
+        .unwrap_or_else(|| DEFAULT_ADMIN.to_string());
+    if !valid_username(&username) {
+        bail!("Tên đăng nhập chỉ gồm chữ, số, '_', '-', '.' (tối đa 64 ký tự)");
+    }
+    let (password, generated) = match provided {
+        Some(p) => {
+            auth::validate_new_password(&p).map_err(|e| anyhow!(e))?;
+            (p, None)
+        }
+        None => {
+            let p = auth::generate_password()?;
+            (p.clone(), Some(p))
+        }
+    };
+    db.set_admin(&username, &auth::hash_password(&password)?)?;
+    let revoked = db.delete_all_sessions()?;
+    db.audit("cli", "reset_password", Some(&username), None)?;
+    remove_initial_password(data_dir);
+    Ok((username, generated, revoked))
+}
+
+pub fn reset_password(
+    data_dir: &Path,
+    username: Option<String>,
+    password_stdin: bool,
+) -> Result<()> {
+    let provided = if password_stdin {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Some(line.trim_end_matches(['\r', '\n']).to_string())
+    } else {
+        None
+    };
+    let (username, generated, revoked) = reset_password_in(data_dir, username, provided)?;
+    println!("✅ Đã đặt lại mật khẩu cho tài khoản '{username}'.");
+    if let Some(p) = generated {
+        println!("   Mật khẩu mới: {p}");
+        println!("   Hãy đổi lại sau khi đăng nhập.");
+    }
+    println!("   Đã huỷ {revoked} phiên đăng nhập cũ.");
+    Ok(())
+}
 
 pub async fn status() -> Result<()> {
     let mut sampler = Sampler::new();
@@ -107,4 +198,59 @@ pub async fn logs(container: &str, tail: usize, follow: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("tiny-cmd-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn bootstrap_creates_admin_once() {
+        let dir = temp_dir("boot");
+        let db = Db::open_in_dir(&dir).unwrap();
+        ensure_admin(&db, &dir).unwrap();
+        let first = db.get_admin().unwrap().unwrap();
+        let file = std::fs::read_to_string(dir.join(INITIAL_PASSWORD_FILE)).unwrap();
+        let pw = file
+            .lines()
+            .nth(1)
+            .unwrap()
+            .trim_start_matches("password: ");
+        assert!(auth::verify_password(pw, &first.password_hash));
+
+        ensure_admin(&db, &dir).unwrap();
+        assert_eq!(
+            db.get_admin().unwrap().unwrap().password_hash,
+            first.password_hash
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_password_rotates_and_revokes() {
+        let dir = temp_dir("reset");
+        {
+            let db = Db::open_in_dir(&dir).unwrap();
+            ensure_admin(&db, &dir).unwrap();
+            db.create_session("x", i64::MAX, None, None).unwrap();
+        }
+        let (user, generated, revoked) = reset_password_in(&dir, None, None).unwrap();
+        assert_eq!(user, "admin");
+        assert_eq!(revoked, 1);
+        assert!(!dir.join(INITIAL_PASSWORD_FILE).exists());
+        let db = Db::open_in_dir(&dir).unwrap();
+        let hash = db.get_admin().unwrap().unwrap().password_hash;
+        assert!(auth::verify_password(&generated.unwrap(), &hash));
+
+        assert!(reset_password_in(&dir, None, Some("short".into())).is_err());
+        assert!(reset_password_in(&dir, Some("bad name".into()), None).is_err());
+        let (user, generated, _) =
+            reset_password_in(&dir, Some("ops".into()), Some("my-own-password".into())).unwrap();
+        assert_eq!((user.as_str(), generated), ("ops", None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

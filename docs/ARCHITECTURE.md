@@ -73,8 +73,9 @@ Rules: AI output is **display-only**. First use shows the user exactly what will
 
 | Method | Path | Feature |
 |---|---|---|
-| GET | `/api/health`, `/api/host` | ✅ |
-| POST | `/api/auth/login`, `/api/auth/logout` | F3 |
+| GET | `/api/health`, `/api/auth/status` (public) · `/api/host` | ✅ |
+| POST | `/api/auth/login` (public), `/api/auth/logout`, `/api/auth/password` | ✅ F3 |
+| GET | `/api/audit?limit=100`, `/api/audit/verify` | ✅ F3 |
 | GET | `/api/metrics/live`, `/api/metrics/stream` (SSE), `/api/metrics/history` | ✅ F4 |
 | GET | `/api/containers?memory=true`, `/api/containers/{id}` | ✅ F5 |
 | POST | `/api/containers/{id}/actions/{start,stop,restart}` | ✅ F5 |
@@ -92,8 +93,12 @@ Logs shown in the local panel are not redacted (the admin owns the server); env 
 Auth: session cookie (`HttpOnly`, `SameSite=Strict`), CSRF token on mutating requests.
 
 ## 6. Security model
-- Panel listens on `127.0.0.1:7878`; remote access through SSH tunnel or (Standalone) Caddy with HTTPS.
-- Single admin, argon2id hash, login rate-limit + temporary lockout. `tiny reset-password` requires root shell.
+- Panel listens on `127.0.0.1:7878`; remote access through SSH tunnel or (Standalone) Caddy with HTTPS (`--secure-cookie`).
+- Single admin, argon2id hash (m=7MiB, t=5, p=1), per-IP lockout (5 failures / 15 min → 15 min). Login verifies the password even for unknown usernames (uniform timing).
+- First run creates `admin` with a random password in `<data-dir>/initial-admin-password` (0600, deleted after the first password change). `tiny reset-password` requires root shell and revokes all sessions.
+- Sessions: random 256-bit token in an `HttpOnly; SameSite=Strict` cookie, 7-day TTL; only `sha256(token)` is stored. Password change revokes all sessions.
+- Audit log (`audit_log`): append-only via SQLite triggers + SHA-256 hash chain; `GET /api/audit/verify` detects edits made with raw file access.
+- Data dir `/var/lib/tinypanel` (0700), `tinypanel.db` (0600, WAL).
 - Agent runs as root (needs Docker socket + host config). Mitigation: minimal attack surface, no shell strings, no AI execution.
 - Secrets (LLM key, Telegram token) stored in SQLite with file mode `0600`.
 - Release binaries published with SHA-256 checksums; installer verifies before installing.

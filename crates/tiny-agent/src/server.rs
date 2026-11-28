@@ -1,31 +1,47 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sysinfo::System;
 use tokio::sync::mpsc;
 
+use crate::auth::{self, sha256_hex, RateLimiter, SESSION_COOKIE, SESSION_TTL_SECS};
+use crate::commands;
 use crate::docker::{Action, ContainerDetail, ContainerView, DockerError, DockerService, LogLine};
 use crate::guard;
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
+use crate::store::{now_unix, AuditCheck, AuditEntry, Db};
 
 #[derive(Clone)]
 pub struct AppState {
     pub metrics: Arc<MetricsStore>,
     pub docker: DockerService,
+    pub db: Db,
+    pub limiter: Arc<RateLimiter>,
     pub allowed_hosts: Arc<Vec<String>>,
+    pub data_dir: Arc<PathBuf>,
+    pub secure_cookie: bool,
+}
+
+pub struct ServeOptions {
+    pub bind: SocketAddr,
+    pub allow_hosts: Vec<String>,
+    pub data_dir: PathBuf,
+    pub secure_cookie: bool,
 }
 
 #[derive(Debug)]
@@ -61,10 +77,27 @@ impl From<DockerError> for ApiError {
     }
 }
 
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        tracing::error!(error = %format!("{e:#}"), "internal error");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Lỗi nội bộ, xem log của tiny-agent",
+        )
+    }
+}
+
+/// Hash of the current session token, set by [`require_auth`].
+#[derive(Clone)]
+struct SessionId(String);
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/health", get(health))
+    let protected = Router::new()
         .route("/api/host", get(host_info))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/auth/password", post(change_password))
+        .route("/api/audit", get(list_audit))
+        .route("/api/audit/verify", get(verify_audit))
         .route("/api/metrics/live", get(metrics_live))
         .route("/api/metrics/stream", get(metrics_stream))
         .route("/api/metrics/history", get(metrics_history))
@@ -76,6 +109,13 @@ pub fn router(state: AppState) -> Router {
             "/api/containers/{id}/actions/{action}",
             post(container_action),
         )
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/status", get(auth_status))
+        .merge(protected)
         .layer(middleware::from_fn_with_state(state.clone(), guard_layer))
         .with_state(state)
 }
@@ -90,9 +130,218 @@ async fn guard_layer(State(st): State<AppState>, req: Request, next: Next) -> Re
     next.run(req).await
 }
 
+fn unauthorized() -> Response {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "Chưa đăng nhập hoặc phiên đã hết hạn",
+    )
+    .into_response()
+}
+
+async fn require_auth(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    let Some(token) = auth::cookie_value(req.headers(), SESSION_COOKIE) else {
+        return unauthorized();
+    };
+    let hash = sha256_hex(token.as_bytes());
+    match st.db.session_valid(&hash, now_unix()) {
+        Ok(true) => {
+            req.extensions_mut().insert(SessionId(hash));
+            next.run(req).await
+        }
+        Ok(false) => unauthorized(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+fn current_actor(st: &AppState) -> String {
+    st.db
+        .get_admin()
+        .ok()
+        .flatten()
+        .map(|a| a.username)
+        .unwrap_or_else(|| auth::DEFAULT_ADMIN.to_string())
+}
+
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "version": tiny_core::VERSION }))
 }
+
+// ---- auth ----
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+async fn login(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<LoginRequest>,
+) -> Result<Response, ApiError> {
+    let ip = peer.ip();
+    if let Err(wait) = st.limiter.check(ip) {
+        let mins = wait.as_secs().div_ceil(60).max(1);
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Đăng nhập sai quá nhiều lần. Thử lại sau {mins} phút"),
+        ));
+    }
+    if body.username.len() > 64 || body.password.len() > 4 * auth::MAX_PASSWORD_LEN {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Dữ liệu không hợp lệ",
+        ));
+    }
+
+    let ok = match st.db.get_admin()? {
+        Some(admin) => {
+            let user_ok = admin.username == body.username;
+            let (pw, hash) = (body.password, admin.password_hash);
+            // Always verify, even for a wrong username, to keep timing uniform.
+            let pw_ok = tokio::task::spawn_blocking(move || auth::verify_password(&pw, &hash))
+                .await
+                .unwrap_or(false);
+            user_ok && pw_ok
+        }
+        None => false,
+    };
+
+    let ip_s = ip.to_string();
+    if !ok {
+        st.limiter.record_failure(ip);
+        st.db.audit_best_effort(
+            "anonymous",
+            "login_failed",
+            Some(&body.username),
+            Some(&ip_s),
+        );
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Sai tên đăng nhập hoặc mật khẩu",
+        ));
+    }
+
+    st.limiter.record_success(ip);
+    let (token, token_hash) = auth::new_session_token()?;
+    let user_agent: Option<String> = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(200).collect());
+    st.db.create_session(
+        &token_hash,
+        now_unix() + SESSION_TTL_SECS,
+        Some(&ip_s),
+        user_agent.as_deref(),
+    )?;
+    st.db
+        .audit_best_effort(&body.username, "login", None, Some(&ip_s));
+    Ok((
+        [(
+            header::SET_COOKIE,
+            auth::session_cookie(&token, st.secure_cookie),
+        )],
+        Json(json!({ "ok": true })),
+    )
+        .into_response())
+}
+
+async fn auth_status(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let authenticated = match auth::cookie_value(&headers, SESSION_COOKIE) {
+        Some(t) => st.db.session_valid(&sha256_hex(t.as_bytes()), now_unix())?,
+        None => false,
+    };
+    Ok(Json(json!({ "authenticated": authenticated })))
+}
+
+async fn logout(
+    State(st): State<AppState>,
+    Extension(SessionId(hash)): Extension<SessionId>,
+) -> Result<Response, ApiError> {
+    st.db.delete_session(&hash)?;
+    st.db
+        .audit_best_effort(&current_actor(&st), "logout", None, None);
+    Ok((
+        [(
+            header::SET_COOKIE,
+            auth::clear_session_cookie(st.secure_cookie),
+        )],
+        Json(json!({ "ok": true })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+async fn change_password(
+    State(st): State<AppState>,
+    Json(body): Json<ChangePasswordRequest>,
+) -> Result<Response, ApiError> {
+    auth::validate_new_password(&body.new_password)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let admin = st
+        .db
+        .get_admin()?
+        .ok_or_else(|| anyhow!("admin account missing"))?;
+
+    let (current, hash) = (body.current_password, admin.password_hash.clone());
+    let ok = tokio::task::spawn_blocking(move || auth::verify_password(&current, &hash))
+        .await
+        .unwrap_or(false);
+    if !ok {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Mật khẩu hiện tại không đúng",
+        ));
+    }
+
+    let new_password = body.new_password;
+    let new_hash = tokio::task::spawn_blocking(move || auth::hash_password(&new_password))
+        .await
+        .map_err(|e| anyhow!("hash task: {e}"))??;
+    st.db.set_admin(&admin.username, &new_hash)?;
+    st.db.delete_all_sessions()?;
+    commands::remove_initial_password(&st.data_dir);
+    st.db
+        .audit_best_effort(&admin.username, "password_changed", None, None);
+    Ok((
+        [(
+            header::SET_COOKIE,
+            auth::clear_session_cookie(st.secure_cookie),
+        )],
+        Json(json!({ "ok": true, "relogin": true })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditQuery {
+    limit: Option<usize>,
+}
+
+async fn list_audit(
+    State(st): State<AppState>,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<Vec<AuditEntry>>, ApiError> {
+    Ok(Json(st.db.list_audit(q.limit.unwrap_or(100).min(500))?))
+}
+
+async fn verify_audit(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(match st.db.verify_audit_chain()? {
+        AuditCheck::Intact(n) => json!({ "intact": true, "entries": n }),
+        AuditCheck::Broken(id) => json!({ "intact": false, "broken_at": id }),
+    }))
+}
+
+// ---- host & metrics ----
 
 async fn host_info(State(st): State<AppState>) -> Json<Value> {
     Json(json!({
@@ -134,6 +383,8 @@ async fn metrics_stream(
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
+
+// ---- containers ----
 
 #[derive(Debug, Deserialize)]
 struct ListQuery {
@@ -195,13 +446,20 @@ async fn container_action(
     State(st): State<AppState>,
     Path((id, action)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let action: Action = action
+    let parsed: Action = action
         .parse()
         .map_err(|e: String| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    st.docker.action(&id, action).await?;
-    tracing::info!(container = %id, ?action, "container action");
+    st.docker.action(&id, parsed).await?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        &format!("container_{action}"),
+        Some(&id),
+        None,
+    );
     Ok(Json(json!({ "ok": true })))
 }
+
+// ---- startup ----
 
 pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
     let mut hosts: Vec<String> = guard::DEFAULT_ALLOWED_HOSTS
@@ -218,9 +476,25 @@ pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
     hosts
 }
 
-pub async fn serve(bind: SocketAddr, extra_hosts: Vec<String>) -> Result<()> {
+pub async fn serve(opts: ServeOptions) -> Result<()> {
+    let bind = opts.bind;
     if !bind.ip().is_loopback() {
         tracing::warn!(%bind, "panel đang mở ra ngoài localhost — hãy đặt sau HTTPS");
+    }
+
+    let db = Db::open_in_dir(&opts.data_dir)?;
+    commands::ensure_admin(&db, &opts.data_dir)?;
+    {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                if let Err(e) = db.purge_expired_sessions(now_unix()) {
+                    tracing::warn!(error = %e, "không dọn được phiên hết hạn");
+                }
+            }
+        });
     }
 
     let store = Arc::new(MetricsStore::default());
@@ -235,19 +509,26 @@ pub async fn serve(bind: SocketAddr, extra_hosts: Vec<String>) -> Result<()> {
     let state = AppState {
         metrics: store,
         docker,
-        allowed_hosts: Arc::new(allowed_hosts(bind, extra_hosts)),
+        db,
+        limiter: Arc::new(RateLimiter::default()),
+        allowed_hosts: Arc::new(allowed_hosts(bind, opts.allow_hosts)),
+        data_dir: Arc::new(opts.data_dir),
+        secure_cookie: opts.secure_cookie,
     };
 
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("không bind được {bind}"))?;
     tracing::info!(%bind, "tiny-agent đang chạy");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("server lỗi")?;
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .context("server lỗi")?;
     Ok(())
 }
 
@@ -255,92 +536,243 @@ pub async fn serve(bind: SocketAddr, extra_hosts: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
     use axum::body::Body;
+    use axum::http::request::Builder;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    const PASSWORD: &str = "test-password-123";
+
     fn test_state() -> AppState {
+        let db = Db::open_in_memory().unwrap();
+        db.set_admin("admin", &auth::hash_password(PASSWORD).unwrap())
+            .unwrap();
         AppState {
             metrics: Arc::new(MetricsStore::default()),
             docker: DockerService::unavailable("test"),
+            db,
+            limiter: Arc::new(RateLimiter::default()),
             allowed_hosts: Arc::new(allowed_hosts("127.0.0.1:7878".parse().unwrap(), vec![])),
+            data_dir: Arc::new(std::env::temp_dir()),
+            secure_cookie: false,
         }
     }
 
-    async fn call(req: Request<Body>) -> (StatusCode, Value) {
-        let resp = router(test_state()).oneshot(req).await.unwrap();
-        let status = resp.status();
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
-    }
-
-    fn get_req(uri: &str) -> axum::http::request::Builder {
+    fn req(method: &str, uri: &str) -> Builder {
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         Request::builder()
+            .method(method)
             .uri(uri)
             .header(header::HOST, "127.0.0.1:7878")
+            .extension(ConnectInfo(peer))
+    }
+
+    async fn send(app: &Router, r: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+        let resp = app.clone().oneshot(r).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&body).unwrap_or(Value::Null),
+        )
+    }
+
+    fn login_req(username: &str, password: &str) -> Request<Body> {
+        req("POST", "/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": username, "password": password }).to_string(),
+            ))
+            .unwrap()
+    }
+
+    /// Logs in and returns the `Cookie` header value.
+    async fn login(app: &Router) -> String {
+        let (status, headers, _) = send(app, login_req("admin", PASSWORD)).await;
+        assert_eq!(status, StatusCode::OK);
+        let set_cookie = headers[header::SET_COOKIE].to_str().unwrap();
+        set_cookie.split(';').next().unwrap().to_string()
     }
 
     #[tokio::test]
-    async fn health_ok() {
-        let (status, v) = call(get_req("/api/health").body(Body::empty()).unwrap()).await;
+    async fn health_is_public() {
+        let app = router(test_state());
+        let (status, _, v) =
+            send(&app, req("GET", "/api/health").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["status"], "ok");
     }
 
     #[tokio::test]
-    async fn rejects_foreign_host_and_origin() {
-        let req = Request::builder()
+    async fn guard_rejects_foreign_host_and_origin() {
+        let app = router(test_state());
+        let r = Request::builder()
             .uri("/api/health")
             .header(header::HOST, "evil.example:7878")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(call(req).await.0, StatusCode::FORBIDDEN);
-
-        let req = get_req("/api/containers/x/actions/stop")
-            .method("POST")
+        assert_eq!(send(&app, r).await.0, StatusCode::FORBIDDEN);
+        let r = req("POST", "/api/auth/login")
             .header(header::ORIGIN, "https://evil.example")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(call(req).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send(&app, r).await.0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
-    async fn docker_unavailable_is_503() {
-        let (status, v) = call(get_req("/api/containers").body(Body::empty()).unwrap()).await;
+    async fn protected_routes_need_session() {
+        let app = router(test_state());
+        for uri in [
+            "/api/containers",
+            "/api/metrics/live",
+            "/api/host",
+            "/api/audit",
+        ] {
+            let (status, _, _) = send(&app, req("GET", uri).body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        let r = req("GET", "/api/containers")
+            .header(header::COOKIE, "tiny_session=forged")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, r).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_session_logout_flow() {
+        let st = test_state();
+        let app = router(st.clone());
+
+        let (status, _, _) = send(&app, login_req("admin", "wrong-password")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = send(&app, login_req("root", PASSWORD)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong username");
+
+        let cookie = login(&app).await;
+        let authed = |uri: &str, method: &str| {
+            req(method, uri)
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let (_, _, v) = send(&app, authed("/api/auth/status", "GET")).await;
+        assert_eq!(v["authenticated"], true);
+        // Passed auth; Docker itself is unavailable in tests.
+        let (status, _, _) = send(&app, authed("/api/containers", "GET")).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(v["error"].as_str().unwrap_or("").contains("Docker"));
+
+        let (status, headers, _) = send(&app, authed("/api/auth/logout", "POST")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
+        let (status, _, _) = send(&app, authed("/api/containers", "GET")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let actions: Vec<String> = st
+            .db
+            .list_audit(10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.action)
+            .collect();
+        assert_eq!(actions, ["logout", "login", "login_failed", "login_failed"]);
+        assert_eq!(st.db.verify_audit_chain().unwrap(), AuditCheck::Intact(4));
+    }
+
+    #[tokio::test]
+    async fn brute_force_is_throttled() {
+        let app = router(test_state());
+        for _ in 0..5 {
+            assert_eq!(
+                send(&app, login_req("admin", "nope-nope-nope")).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // Locked out even with the right password.
+        let (status, _, v) = send(&app, login_req("admin", PASSWORD)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(v["error"].as_str().unwrap().contains("phút"));
+    }
+
+    #[tokio::test]
+    async fn change_password_revokes_sessions() {
+        let st = test_state();
+        let app = router(st.clone());
+        let cookie = login(&app).await;
+        let change = |current: &str, new: &str| {
+            req("POST", "/api/auth/password")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "current_password": current, "new_password": new }).to_string(),
+                ))
+                .unwrap()
+        };
+        assert_eq!(
+            send(&app, change(PASSWORD, "short")).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, change("bad-current-pw", "a-brand-new-password"))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, _, v) = send(&app, change(PASSWORD, "a-brand-new-password")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["relogin"], true);
+
+        let r = req("GET", "/api/host")
+            .header(header::COOKIE, cookie.clone())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, r).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(&app, login_req("admin", PASSWORD)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&app, login_req("admin", "a-brand-new-password"))
+                .await
+                .0,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
     async fn invalid_action_and_ref() {
-        let req = get_req("/api/containers/api/actions/rm")
-            .method("POST")
+        let app = router(test_state());
+        let cookie = login(&app).await;
+        let r = req("POST", "/api/containers/api/actions/rm")
+            .header(header::COOKIE, cookie.clone())
             .body(Body::empty())
             .unwrap();
-        assert_eq!(call(req).await.0, StatusCode::BAD_REQUEST);
-
-        let req = get_req("/api/containers/..%2Fetc")
+        assert_eq!(send(&app, r).await.0, StatusCode::BAD_REQUEST);
+        let r = req("GET", "/api/containers/..%2Fetc")
+            .header(header::COOKIE, cookie)
             .body(Body::empty())
             .unwrap();
-        assert_eq!(call(req).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(send(&app, r).await.0, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn metrics_not_ready_then_ready() {
         let st = test_state();
         let app = router(st.clone());
-        let resp = app
-            .clone()
-            .oneshot(get_req("/api/metrics/live").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-
+        let cookie = login(&app).await;
+        let live = || {
+            req("GET", "/api/metrics/live")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(send(&app, live()).await.0, StatusCode::SERVICE_UNAVAILABLE);
         st.metrics.set_latest(metrics::Sampler::new().sample());
-        let resp = app
-            .oneshot(get_req("/api/metrics/live").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(send(&app, live()).await.0, StatusCode::OK);
     }
 
     #[test]

@@ -187,6 +187,10 @@ impl Sampler {
                 if !keep_disk(&mount, &fs) {
                     return None;
                 }
+                // Containers bind-mount single files (/etc/hostname, /etc/hosts).
+                if !d.mount_point().is_dir() {
+                    return None;
+                }
                 // Bind mounts of the same device show up multiple times.
                 if !seen_devices.insert(d.name().to_os_string()) && mount != "/" {
                     return None;

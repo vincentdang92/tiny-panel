@@ -20,6 +20,7 @@ cargo run -p tiny-agent -- serve     # panel on 127.0.0.1:7878
 cargo build --release --target x86_64-unknown-linux-musl -p tiny-agent
 ```
 Dev on Windows without Rust: `scripts/check.sh` (fmt + clippy + test) and `scripts/smoke.sh` (real Docker, mount `/var/run/docker.sock`) run inside `docker run --rm -v "${PWD}:/app" -v tiny-cargo-registry:/usr/local/cargo/registry -v tiny-target:/app/target -w /app rust:1-slim sh scripts/<name>.sh`.
+Release: bump `version` in root `Cargo.toml` → commit → `git tag v<version>` → push tag. `.github/workflows/release.yml` builds static musl binaries (x86_64, aarch64) with cargo-zigbuild and publishes `tiny-<target>.tar.gz`, `install.sh`, `SHA256SUMS`. Installer: `installer/install.sh` (must pass shellcheck; test with `scripts/test-installer-*.sh`).
 
 ## Layout
 ```text

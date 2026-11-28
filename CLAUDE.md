@@ -19,7 +19,7 @@ cargo run -p tiny-agent -- serve     # panel on 127.0.0.1:7878
 # Release (Linux target):
 cargo build --release --target x86_64-unknown-linux-musl -p tiny-agent
 ```
-Dev on Windows without Rust: run the same commands inside `docker run --rm -v "${PWD}:/app" -w /app rust:1-slim ...`.
+Dev on Windows without Rust: `scripts/check.sh` (fmt + clippy + test) and `scripts/smoke.sh` (real Docker, mount `/var/run/docker.sock`) run inside `docker run --rm -v "${PWD}:/app" -v tiny-cargo-registry:/usr/local/cargo/registry -v tiny-target:/app/target -w /app rust:1-slim sh scripts/<name>.sh`.
 
 ## Layout
 ```text

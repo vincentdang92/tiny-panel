@@ -15,14 +15,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
-axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+axum = { version = "0.8", features = ["ws"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sysinfo = { version = "0.36", default-features = false, features = ["disk", "network", "system"] }
+bollard = "0.21"   # default features: unix socket + named pipe, no TLS/openssl
+futures-util = "0.3"
 # Planned (add to a crate when the feature lands):
 # thiserror = "2"       # typed errors in tiny-core
-# bollard = "0.18"      # Docker API (F5, F6, F7)
-# sysinfo = "0.33"      # host metrics (F4)
 # rusqlite = { version = "0.32", features = ["bundled"] }  # local storage
 # argon2 = "0.5"        # admin password hashing (F3)
 # reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }  # LLM + Telegram

@@ -4,6 +4,7 @@
 //! and safe to reuse from the agent, the CLI and future cloud services.
 
 pub mod diagnose;
+pub mod format;
 pub mod prompt;
 pub mod redact;
 

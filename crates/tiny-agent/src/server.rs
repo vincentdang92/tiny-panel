@@ -20,12 +20,13 @@ use sysinfo::System;
 use tokio::sync::mpsc;
 
 use crate::ai::{self, AiConfigUpdate, AiConfigView};
+use crate::alerts::{self, AlertsConfigUpdate, AlertsConfigView};
 use crate::auth::{self, sha256_hex, RateLimiter, SESSION_COOKIE, SESSION_TTL_SECS};
 use crate::commands;
 use crate::docker::{Action, ContainerDetail, ContainerView, DockerError, DockerService, LogLine};
 use crate::guard;
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
-use crate::store::{now_unix, AuditCheck, AuditEntry, Db, DiagnosisRecord};
+use crate::store::{now_unix, AlertRecord, AuditCheck, AuditEntry, Db, DiagnosisRecord};
 use crate::ui;
 
 #[derive(Clone)]
@@ -122,6 +123,12 @@ pub fn router(state: AppState) -> Router {
             get(get_ai_settings).put(put_ai_settings),
         )
         .route("/api/settings/ai/test", post(test_ai_settings))
+        .route(
+            "/api/settings/alerts",
+            get(get_alerts_settings).put(put_alerts_settings),
+        )
+        .route("/api/settings/alerts/test", post(test_alerts_settings))
+        .route("/api/alerts", get(list_alerts))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -569,6 +576,45 @@ async fn diagnose_history(
     Ok(Json(st.db.list_diagnoses(&id, 10)?))
 }
 
+// ---- alerts & watchers (F7) ----
+
+async fn get_alerts_settings(
+    State(st): State<AppState>,
+) -> Result<Json<AlertsConfigView>, ApiError> {
+    let cfg = alerts::load_config(&st.db)?;
+    Ok(Json(alerts::config_view(&cfg)))
+}
+
+async fn put_alerts_settings(
+    State(st): State<AppState>,
+    Json(body): Json<AlertsConfigUpdate>,
+) -> Result<Json<AlertsConfigView>, ApiError> {
+    let view = alerts::save_config(&st.db, body)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "alerts_settings_updated",
+        Some(if view.telegram_enabled {
+            "telegram"
+        } else {
+            "off"
+        }),
+        None,
+    );
+    Ok(Json(view))
+}
+
+async fn test_alerts_settings(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    alerts::send_test(&st.db)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_alerts(State(st): State<AppState>) -> Result<Json<Vec<AlertRecord>>, ApiError> {
+    Ok(Json(st.db.list_alerts(50)?))
+}
+
 // ---- startup ----
 
 pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
@@ -615,6 +661,7 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
         Ok(()) => tracing::info!("đã kết nối Docker"),
         Err(e) => tracing::warn!(error = %e, "Docker chưa sẵn sàng, các API container sẽ trả 503"),
     }
+    alerts::spawn_watchers(db.clone(), docker.clone(), store.clone());
 
     let state = AppState {
         metrics: store,

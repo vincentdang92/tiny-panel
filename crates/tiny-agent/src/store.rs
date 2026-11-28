@@ -67,6 +67,17 @@ CREATE TABLE diagnoses (
 );
 CREATE INDEX diagnoses_container ON diagnoses (container_id, ts DESC);
 "#,
+    r#"
+CREATE TABLE alerts (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts      INTEGER NOT NULL,
+    kind    TEXT NOT NULL,
+    target  TEXT NOT NULL,
+    message TEXT NOT NULL,
+    sent    INTEGER NOT NULL
+);
+CREATE INDEX alerts_ts ON alerts (ts DESC);
+"#,
 ];
 
 pub fn now_unix() -> i64 {
@@ -114,6 +125,16 @@ pub struct DiagnosisRecord {
     pub exit_code: Option<i64>,
     pub oom_killed: bool,
     pub diagnosis: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlertRecord {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+    pub target: String,
+    pub message: String,
+    pub sent: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -249,6 +270,36 @@ impl Db {
                 exit_code: r.get(6)?,
                 oom_killed: oom != 0,
                 diagnosis: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    // ---- alerts ----
+
+    pub fn save_alert(&self, kind: &str, target: &str, message: &str, sent: bool) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO alerts (ts, kind, target, message, sent) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now_unix(), kind, target, message, i64::from(sent)],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_alerts(&self, limit: usize) -> Result<Vec<AlertRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, kind, target, message, sent FROM alerts ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let sent: i64 = r.get(5)?;
+            Ok(AlertRecord {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                kind: r.get(2)?,
+                target: r.get(3)?,
+                message: r.get(4)?,
+                sent: sent != 0,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)

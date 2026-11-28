@@ -125,6 +125,27 @@ export interface DiagnosisRecord {
   diagnosis: string;
 }
 
+export interface AlertsConfigView {
+  telegram_enabled: boolean;
+  has_bot_token: boolean;
+  bot_token_preview: string | null;
+  chat_id: string | null;
+  has_webhook: boolean;
+  webhook_preview: string | null;
+  ram_threshold: number;
+  disk_threshold: number;
+  ai_on_crash: boolean;
+}
+
+export interface AlertRecord {
+  id: number;
+  ts: number;
+  kind: string;
+  target: string;
+  message: string;
+  sent: boolean;
+}
+
 export class ApiErr extends Error {
   status: number;
   constructor(status: number, message: string) {

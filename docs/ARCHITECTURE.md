@@ -73,16 +73,21 @@ Rules: AI output is **display-only**. First use shows the user exactly what will
 
 | Method | Path | Feature |
 |---|---|---|
-| GET | `/api/health` | done |
+| GET | `/api/health`, `/api/host` | ✅ |
 | POST | `/api/auth/login`, `/api/auth/logout` | F3 |
-| GET | `/api/metrics/live` (SSE), `/api/metrics/history` | F4 |
-| GET | `/api/containers`, `/api/containers/:id` | F5 |
-| POST | `/api/containers/:id/{start,stop,restart}` | F5 |
-| WS | `/api/containers/:id/logs` | F5 |
-| POST | `/api/containers/:id/diagnose` | F6 |
+| GET | `/api/metrics/live`, `/api/metrics/stream` (SSE), `/api/metrics/history` | ✅ F4 |
+| GET | `/api/containers?memory=true`, `/api/containers/{id}` | ✅ F5 |
+| POST | `/api/containers/{id}/actions/{start,stop,restart}` | ✅ F5 |
+| GET | `/api/containers/{id}/logs?tail=200` | ✅ F5 |
+| WS | `/api/containers/{id}/logs/ws?tail=100` | ✅ F5 |
+| POST | `/api/containers/{id}/diagnose` | F6 |
 | GET/PUT | `/api/settings/{ai,alerts}`, POST `/api/settings/alerts/test` | F6, F7 |
 | GET/POST | `/api/clean/preview`, `/api/clean/run` | F8 |
 | GET/POST/DELETE | `/api/domains` | F9 |
+
+Every request passes the Host/Origin guard ([guard.rs](../crates/tiny-agent/src/guard.rs)): `Host` must be an allowed name (localhost, 127.0.0.1, ::1, bind IP, `--allow-host`), and any `Origin` must match too. This blocks DNS rebinding, CSRF and cross-site WebSocket hijacking.
+Container refs are validated (`[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`) before reaching the Docker API.
+Logs shown in the local panel are not redacted (the admin owns the server); env values are.
 
 Auth: session cookie (`HttpOnly`, `SameSite=Strict`), CSRF token on mutating requests.
 

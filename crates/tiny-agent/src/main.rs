@@ -1,6 +1,10 @@
 //! `tiny` — TinyPanel agent and CLI.
 
 mod cli;
+mod commands;
+mod docker;
+mod guard;
+mod metrics;
 mod server;
 
 use anyhow::{bail, Result};
@@ -19,14 +23,18 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { bind } => server::serve(bind).await,
+        Command::Serve { bind, allow_hosts } => server::serve(bind, allow_hosts).await,
         Command::Version => {
             println!("tiny {}", tiny_core::VERSION);
             Ok(())
         }
-        Command::Status => not_yet("status", "F4/F10"),
+        Command::Status => commands::status().await,
+        Command::Logs {
+            container,
+            tail,
+            follow,
+        } => commands::logs(&container, tail, follow).await,
         Command::Doctor { container } => not_yet(&format!("doctor {container}"), "F6"),
-        Command::Logs { container, .. } => not_yet(&format!("logs {container}"), "F5"),
         Command::Clean { .. } => not_yet("clean", "F8"),
         Command::Domain { cmd } => match cmd {
             DomainCmd::Add { .. } | DomainCmd::Rm { .. } | DomainCmd::Ls => not_yet("domain", "F9"),

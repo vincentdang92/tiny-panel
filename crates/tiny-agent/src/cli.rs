@@ -17,6 +17,9 @@ pub enum Command {
         /// Địa chỉ lắng nghe. Mặc định chỉ localhost — truy cập qua SSH tunnel.
         #[arg(long, default_value = "127.0.0.1:7878")]
         bind: SocketAddr,
+        /// Cho phép thêm Host/Origin (vd: domain của panel). Lặp lại được.
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
     },
     /// Tóm tắt tình trạng VPS và container
     Status,
@@ -25,6 +28,9 @@ pub enum Command {
     /// Xem log của container
     Logs {
         container: String,
+        /// Số dòng cuối cần xem
+        #[arg(short = 'n', long, default_value_t = 200)]
+        tail: usize,
         /// Theo dõi log realtime
         #[arg(short, long)]
         follow: bool,
@@ -77,7 +83,7 @@ mod tests {
     fn serve_defaults_to_localhost() {
         let cli = Cli::try_parse_from(["tiny", "serve"]).expect("parse");
         match cli.command {
-            Command::Serve { bind } => assert!(bind.ip().is_loopback()),
+            Command::Serve { bind, .. } => assert!(bind.ip().is_loopback()),
             other => panic!("unexpected {other:?}"),
         }
     }

@@ -1,6 +1,6 @@
 # TinyPanel
 
-> Panel Docker siêu nhẹ cho VPS 1GB, có bác sĩ AI. **Bản alpha — hiện có CLI + API, panel web đang phát triển.**
+> Panel Docker siêu nhẹ cho VPS 1GB, có bác sĩ AI. **Đang phát triển — đã có Web UI (Dashboard, Container, Log realtime, Audit) + CLI + API.**
 
 - 🪶 Một file binary tĩnh ~5MB, **RAM ~5MB** khi chạy (bản release)
 - 🩺 "Tại sao app chết?" — AI chẩn đoán bằng tiếng Việt, tự che mật khẩu/token *(đang làm)*

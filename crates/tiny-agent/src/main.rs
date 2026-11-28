@@ -8,6 +8,7 @@ mod guard;
 mod metrics;
 mod server;
 mod store;
+mod ui;
 
 use anyhow::{bail, Result};
 use clap::Parser;

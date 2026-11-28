@@ -1,0 +1,144 @@
+export interface DiskUsage {
+  mount: string;
+  fs: string;
+  total: number;
+  available: number;
+  used_percent: number;
+}
+
+export interface Snapshot {
+  ts: number;
+  cpu_percent: number;
+  cpu_count: number;
+  load_avg: [number, number, number];
+  mem_total: number;
+  mem_used: number;
+  mem_available: number;
+  swap_total: number;
+  swap_used: number;
+  disks: DiskUsage[];
+  net_rx_bps: number;
+  net_tx_bps: number;
+  uptime_secs: number;
+}
+
+export interface HistoryPoint {
+  ts: number;
+  cpu_percent: number;
+  mem_percent: number;
+  disk_percent: number;
+  net_rx_bps: number;
+  net_tx_bps: number;
+}
+
+export interface HostInfo {
+  hostname: string | null;
+  os: string | null;
+  kernel: string | null;
+  cpu_count: number | null;
+  version: string;
+}
+
+export interface ContainerView {
+  id: string;
+  short_id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  created: number;
+  ports: string[];
+  compose_project: string | null;
+  mem_usage: number | null;
+}
+
+export interface EnvVar {
+  key: string;
+  value: string;
+}
+
+export interface ContainerDetail {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  health: string | null;
+  exit_code: number | null;
+  oom_killed: boolean;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  restart_count: number;
+  restart_policy: string | null;
+  mem_limit: number | null;
+  env: EnvVar[];
+  ports: string[];
+  networks: string[];
+}
+
+export interface LogLine {
+  stream: "stdout" | "stderr";
+  text: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  ts: number;
+  actor: string;
+  action: string;
+  target: string | null;
+  detail: string | null;
+}
+
+export interface AuditVerify {
+  intact: boolean;
+  entries?: number;
+  broken_at?: number;
+}
+
+export class ApiErr extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+let onUnauthorized: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: () => void) {
+  onUnauthorized = fn;
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    credentials: "same-origin",
+    headers: {
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...init?.headers,
+    },
+  });
+  if (res.status === 401 && path !== "/api/auth/login") {
+    onUnauthorized?.();
+  }
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const msg =
+      (data && typeof data === "object" && "error" in data && typeof (data as { error: unknown }).error === "string"
+        ? (data as { error: string }).error
+        : null) || `Lỗi HTTP ${res.status}`;
+    throw new ApiErr(res.status, msg);
+  }
+  return data as T;
+}
+
+export function wsUrl(path: string): string {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}${path}`;
+}

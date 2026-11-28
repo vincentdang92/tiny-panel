@@ -1,11 +1,13 @@
 //! `tiny` — TinyPanel agent and CLI.
 
+mod auth;
 mod cli;
 mod commands;
 mod docker;
 mod guard;
 mod metrics;
 mod server;
+mod store;
 
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -23,7 +25,19 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { bind, allow_hosts } => server::serve(bind, allow_hosts).await,
+        Command::Serve {
+            bind,
+            allow_hosts,
+            secure_cookie,
+        } => {
+            server::serve(server::ServeOptions {
+                bind,
+                allow_hosts,
+                data_dir: cli.data_dir,
+                secure_cookie,
+            })
+            .await
+        }
         Command::Version => {
             println!("tiny {}", tiny_core::VERSION);
             Ok(())
@@ -34,12 +48,15 @@ async fn main() -> Result<()> {
             tail,
             follow,
         } => commands::logs(&container, tail, follow).await,
+        Command::ResetPassword {
+            username,
+            password_stdin,
+        } => commands::reset_password(&cli.data_dir, username, password_stdin),
         Command::Doctor { container } => not_yet(&format!("doctor {container}"), "F6"),
         Command::Clean { .. } => not_yet("clean", "F8"),
         Command::Domain { cmd } => match cmd {
             DomainCmd::Add { .. } | DomainCmd::Rm { .. } | DomainCmd::Ls => not_yet("domain", "F9"),
         },
-        Command::ResetPassword => not_yet("reset-password", "F3"),
         Command::Uninstall => not_yet("uninstall", "F1"),
     }
 }

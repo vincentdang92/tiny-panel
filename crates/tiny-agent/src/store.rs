@@ -1,0 +1,422 @@
+//! Local storage (SQLite): settings, admin account, sessions, audit log.
+//!
+//! The connection is shared behind a mutex; all queries are tiny, so they run
+//! inline. Never hold the lock across an `.await`.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::auth::sha256_hex;
+
+pub const DB_FILE: &str = "tinypanel.db";
+const AUDIT_GENESIS: &str = "genesis";
+
+/// Append-only list. Never edit an applied migration; add a new one.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE admin (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    username      TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    ip         TEXT,
+    user_agent TEXT
+);
+CREATE INDEX sessions_expires ON sessions (expires_at);
+CREATE TABLE audit_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        INTEGER NOT NULL,
+    actor     TEXT NOT NULL,
+    action    TEXT NOT NULL,
+    target    TEXT,
+    detail    TEXT,
+    prev_hash TEXT NOT NULL,
+    hash      TEXT NOT NULL
+);
+CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+"#];
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+pub fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct Admin {
+    pub username: String,
+    pub password_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub ts: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AuditCheck {
+    Intact(usize),
+    /// First entry whose hash does not match the chain.
+    Broken(i64),
+}
+
+fn audit_hash(
+    prev: &str,
+    ts: i64,
+    actor: &str,
+    action: &str,
+    target: Option<&str>,
+    detail: Option<&str>,
+) -> String {
+    let payload = format!(
+        "{prev}\x1f{ts}\x1f{actor}\x1f{action}\x1f{}\x1f{}",
+        target.unwrap_or(""),
+        detail.unwrap_or("")
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Db {
+    /// Opens (creating if needed) `<dir>/tinypanel.db`. Dir is 0700, file 0600.
+    pub fn open_in_dir(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("không tạo được thư mục dữ liệu {}", dir.display()))?;
+        set_mode(dir, 0o700).ok();
+        let path = dir.join(DB_FILE);
+        let conn =
+            Connection::open(&path).with_context(|| format!("không mở được {}", path.display()))?;
+        set_mode(&path, 0o600).ok();
+        Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A panic while holding the lock cannot corrupt SQLite state; recover.
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // ---- admin ----
+
+    pub fn get_admin(&self) -> Result<Option<Admin>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT username, password_hash FROM admin WHERE id = 1",
+                [],
+                |r| {
+                    Ok(Admin {
+                        username: r.get(0)?,
+                        password_hash: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_admin(&self, username: &str, password_hash: &str) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO admin (id, username, password_hash, created_at, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               username = excluded.username,
+               password_hash = excluded.password_hash,
+               updated_at = excluded.updated_at",
+            params![username, password_hash, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    // ---- sessions ----
+
+    pub fn create_session(
+        &self,
+        token_hash: &str,
+        expires_at: i64,
+        ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO sessions (token_hash, created_at, expires_at, ip, user_agent)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![token_hash, now_unix(), expires_at, ip, user_agent],
+        )?;
+        Ok(())
+    }
+
+    pub fn session_valid(&self, token_hash: &str, now: i64) -> Result<bool> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn delete_session(&self, token_hash: &str) -> Result<()> {
+        self.lock().execute(
+            "DELETE FROM sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_all_sessions(&self) -> Result<usize> {
+        Ok(self.lock().execute("DELETE FROM sessions", [])?)
+    }
+
+    pub fn purge_expired_sessions(&self, now: i64) -> Result<usize> {
+        Ok(self
+            .lock()
+            .execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?)
+    }
+
+    // ---- audit log ----
+
+    /// Appends a hash-chained entry. Never put secrets in `target`/`detail`.
+    pub fn audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let prev: String = tx
+            .query_row(
+                "SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| AUDIT_GENESIS.to_string());
+        let ts = now_unix();
+        let hash = audit_hash(&prev, ts, actor, action, target, detail);
+        tx.execute(
+            "INSERT INTO audit_log (ts, actor, action, target, detail, prev_hash, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![ts, actor, action, target, detail, prev, hash],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Like [`Db::audit`] but only logs on failure: auditing must never
+    /// break the user-facing action.
+    pub fn audit_best_effort(
+        &self,
+        actor: &str,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        if let Err(e) = self.audit(actor, action, target, detail) {
+            tracing::error!(error = %e, action, "không ghi được audit log");
+        }
+    }
+
+    pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, actor, action, target, detail
+             FROM audit_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(AuditEntry {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                actor: r.get(2)?,
+                action: r.get(3)?,
+                target: r.get(4)?,
+                detail: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn verify_audit_chain(&self) -> Result<AuditCheck> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, actor, action, target, detail, prev_hash, hash
+             FROM audit_log ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut expected_prev = AUDIT_GENESIS.to_string();
+        let mut count = 0usize;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let ts: i64 = r.get(1)?;
+            let actor: String = r.get(2)?;
+            let action: String = r.get(3)?;
+            let target: Option<String> = r.get(4)?;
+            let detail: Option<String> = r.get(5)?;
+            let prev: String = r.get(6)?;
+            let hash: String = r.get(7)?;
+            let recomputed = audit_hash(
+                &prev,
+                ts,
+                &actor,
+                &action,
+                target.as_deref(),
+                detail.as_deref(),
+            );
+            if prev != expected_prev || recomputed != hash {
+                return Ok(AuditCheck::Broken(id));
+            }
+            expected_prev = hash;
+            count += 1;
+        }
+        Ok(AuditCheck::Intact(count))
+    }
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql)
+            .with_context(|| format!("migration {} lỗi", i + 1))?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let db = Db::open_in_memory().unwrap();
+        migrate(&db.lock()).unwrap();
+        let v: i64 = db
+            .lock()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn file_db_persists() {
+        let dir = std::env::temp_dir().join(format!("tiny-test-{}", std::process::id()));
+        {
+            let db = Db::open_in_dir(&dir).unwrap();
+            db.set_admin("admin", "h").unwrap();
+        }
+        let db = Db::open_in_dir(&dir).unwrap();
+        assert_eq!(db.get_admin().unwrap().unwrap().username, "admin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_upsert() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.get_admin().unwrap().is_none());
+        db.set_admin("admin", "h1").unwrap();
+        db.set_admin("root", "h2").unwrap();
+        let a = db.get_admin().unwrap().unwrap();
+        assert_eq!(
+            (a.username.as_str(), a.password_hash.as_str()),
+            ("root", "h2")
+        );
+    }
+
+    #[test]
+    fn sessions_expire_and_revoke() {
+        let db = Db::open_in_memory().unwrap();
+        db.create_session("a", 100, None, None).unwrap();
+        db.create_session("b", 200, Some("127.0.0.1"), Some("ua"))
+            .unwrap();
+        assert!(db.session_valid("a", 50).unwrap());
+        assert!(!db.session_valid("a", 100).unwrap());
+        assert!(!db.session_valid("zzz", 0).unwrap());
+        assert_eq!(db.purge_expired_sessions(150).unwrap(), 1);
+        db.delete_session("b").unwrap();
+        assert!(!db.session_valid("b", 0).unwrap());
+        db.create_session("c", 999, None, None).unwrap();
+        assert_eq!(db.delete_all_sessions().unwrap(), 1);
+    }
+
+    #[test]
+    fn audit_chain_detects_tampering() {
+        let db = Db::open_in_memory().unwrap();
+        db.audit("admin", "login", None, Some("127.0.0.1")).unwrap();
+        db.audit("admin", "container_restart", Some("api"), None)
+            .unwrap();
+        db.audit("cli", "reset_password", None, None).unwrap();
+        assert_eq!(db.verify_audit_chain().unwrap(), AuditCheck::Intact(3));
+        assert_eq!(db.list_audit(10).unwrap()[0].action, "reset_password");
+
+        // Triggers block edits through normal SQL.
+        let err = db
+            .lock()
+            .execute("UPDATE audit_log SET action = 'x' WHERE id = 2", []);
+        assert!(err.is_err());
+        assert!(db.lock().execute("DELETE FROM audit_log", []).is_err());
+
+        // Someone with raw file access drops the trigger and edits a row.
+        db.lock()
+            .execute_batch(
+                "DROP TRIGGER audit_no_update; UPDATE audit_log SET target = 'db' WHERE id = 2;",
+            )
+            .unwrap();
+        assert_eq!(db.verify_audit_chain().unwrap(), AuditCheck::Broken(2));
+    }
+}

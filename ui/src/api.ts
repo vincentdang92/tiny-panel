@@ -146,6 +146,34 @@ export interface AlertRecord {
   sent: boolean;
 }
 
+export interface UsageBucket {
+  total_count: number;
+  active_count: number;
+  total_bytes: number;
+  reclaimable_bytes: number;
+}
+
+export interface OrphanVolume {
+  name: string;
+  size_bytes: number;
+}
+
+export interface CleanPreview {
+  containers: UsageBucket;
+  images: UsageBucket;
+  build_cache: UsageBucket;
+  volumes: UsageBucket;
+  orphan_volumes: OrphanVolume[];
+  reclaimable_total_bytes: number;
+}
+
+export interface CleanResult {
+  containers_deleted: number;
+  images_deleted: number;
+  caches_deleted: number;
+  reclaimed_bytes: number;
+}
+
 export class ApiErr extends Error {
   status: number;
   constructor(status: number, message: string) {

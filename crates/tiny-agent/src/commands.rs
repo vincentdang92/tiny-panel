@@ -10,7 +10,7 @@ use tiny_core::format::{human_bytes, human_duration_vi, percent};
 
 use crate::ai;
 use crate::auth::{self, DEFAULT_ADMIN};
-use crate::docker::{ContainerView, DockerService};
+use crate::docker::{CleanOptions, ContainerView, DockerService};
 use crate::metrics::{Sampler, Snapshot};
 use crate::store::{set_mode, Db};
 
@@ -235,6 +235,71 @@ pub async fn doctor(data_dir: &Path, container: &str) -> Result<()> {
         ctx.exit_code,
         ctx.oom_killed,
         &reply,
+    );
+    Ok(())
+}
+
+pub async fn clean(yes: bool) -> Result<()> {
+    let docker = DockerService::connect();
+    let p = docker.clean_preview().await?;
+    let stopped = p
+        .containers
+        .total_count
+        .saturating_sub(p.containers.active_count);
+    let unused_imgs = p.images.total_count.saturating_sub(p.images.active_count);
+
+    println!("Xem trước dung lượng có thể giải phóng:");
+    println!(
+        "  • Container đã dừng ({stopped}):  {}",
+        human_bytes(p.containers.reclaimable_bytes)
+    );
+    println!(
+        "  • Image không dùng ({unused_imgs}):     {}",
+        human_bytes(p.images.reclaimable_bytes)
+    );
+    println!(
+        "  • Build cache:              {}",
+        human_bytes(p.build_cache.reclaimable_bytes)
+    );
+    println!(
+        "  → Tổng sẽ giải phóng:       {}",
+        human_bytes(p.reclaimable_total_bytes)
+    );
+    if !p.orphan_volumes.is_empty() {
+        println!(
+            "\nVolume không có container gắn ({}, KHÔNG tự xoá để tránh mất dữ liệu):",
+            p.orphan_volumes.len()
+        );
+        for v in p.orphan_volumes.iter().take(10) {
+            println!("  - {} ({})", v.name, human_bytes(v.size_bytes));
+        }
+    }
+
+    if p.reclaimable_total_bytes == 0 {
+        println!("\nKhông có rác Docker nào cần dọn.");
+        return Ok(());
+    }
+
+    if !yes {
+        use std::io::Write;
+        print!("\nTiếp tục dọn container dừng, image thừa và build cache? [y/N]: ");
+        std::io::stdout().flush()?;
+        let mut ans = String::new();
+        std::io::stdin().read_line(&mut ans)?;
+        let a = ans.trim().to_ascii_lowercase();
+        if a != "y" && a != "yes" {
+            println!("Đã huỷ.");
+            return Ok(());
+        }
+    }
+
+    let res = docker.clean_run(CleanOptions::default()).await?;
+    println!(
+        "✅ Đã giải phóng {} (xoá {} container, {} image, {} build cache).",
+        human_bytes(res.reclaimed_bytes),
+        res.containers_deleted,
+        res.images_deleted,
+        res.caches_deleted
     );
     Ok(())
 }

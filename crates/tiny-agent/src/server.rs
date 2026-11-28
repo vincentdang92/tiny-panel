@@ -23,7 +23,10 @@ use crate::ai::{self, AiConfigUpdate, AiConfigView};
 use crate::alerts::{self, AlertsConfigUpdate, AlertsConfigView};
 use crate::auth::{self, sha256_hex, RateLimiter, SESSION_COOKIE, SESSION_TTL_SECS};
 use crate::commands;
-use crate::docker::{Action, ContainerDetail, ContainerView, DockerError, DockerService, LogLine};
+use crate::docker::{
+    Action, CleanOptions, CleanPreview, CleanResult, ContainerDetail, ContainerView, DockerError,
+    DockerService, LogLine,
+};
 use crate::guard;
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
 use crate::store::{now_unix, AlertRecord, AuditCheck, AuditEntry, Db, DiagnosisRecord};
@@ -129,6 +132,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/settings/alerts/test", post(test_alerts_settings))
         .route("/api/alerts", get(list_alerts))
+        .route("/api/clean/preview", get(clean_preview))
+        .route("/api/clean/run", post(clean_run))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -613,6 +618,27 @@ async fn test_alerts_settings(State(st): State<AppState>) -> Result<Json<Value>,
 
 async fn list_alerts(State(st): State<AppState>) -> Result<Json<Vec<AlertRecord>>, ApiError> {
     Ok(Json(st.db.list_alerts(50)?))
+}
+
+// ---- disk clean (F8) ----
+
+async fn clean_preview(State(st): State<AppState>) -> Result<Json<CleanPreview>, ApiError> {
+    Ok(Json(st.docker.clean_preview().await?))
+}
+
+async fn clean_run(
+    State(st): State<AppState>,
+    body: Option<Json<CleanOptions>>,
+) -> Result<Json<CleanResult>, ApiError> {
+    let opts = body.map(|b| b.0).unwrap_or_default();
+    let res = st.docker.clean_run(opts).await?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "disk_clean",
+        Some("docker"),
+        Some(&tiny_core::format::human_bytes(res.reclaimed_bytes)),
+    );
+    Ok(Json(res))
 }
 
 // ---- startup ----

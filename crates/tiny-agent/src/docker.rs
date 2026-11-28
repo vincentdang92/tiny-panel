@@ -9,15 +9,17 @@ use std::str::FromStr;
 use bollard::container::LogOutput;
 use bollard::models::{
     ContainerInspectResponse, ContainerMemoryStats, ContainerSummary, EventMessage, PortSummary,
+    SystemDataUsageResponse,
 };
 use bollard::query_parameters::{
     EventsOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
-    RestartContainerOptionsBuilder, StatsOptionsBuilder, StopContainerOptionsBuilder,
+    PruneBuildOptionsBuilder, PruneImagesOptionsBuilder, RestartContainerOptionsBuilder,
+    StatsOptionsBuilder, StopContainerOptionsBuilder,
 };
 use bollard::Docker;
 use futures_util::future::join_all;
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tiny_core::diagnose::DiagnosticContext;
 use tiny_core::redact::redact_env_value;
 use tokio::sync::mpsc;
@@ -350,6 +352,129 @@ pub struct DockerService {
     client: Result<Docker, String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UsageBucket {
+    pub total_count: u64,
+    pub active_count: u64,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OrphanVolume {
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanPreview {
+    pub containers: UsageBucket,
+    pub images: UsageBucket,
+    pub build_cache: UsageBucket,
+    pub volumes: UsageBucket,
+    /// Volumes with RefCount == 0; listed for info only, NEVER auto-deleted.
+    pub orphan_volumes: Vec<OrphanVolume>,
+    /// Containers + images + build cache (never includes volumes).
+    pub reclaimable_total_bytes: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CleanOptions {
+    #[serde(default = "default_true")]
+    pub containers: bool,
+    #[serde(default = "default_true")]
+    pub images: bool,
+    #[serde(default = "default_true")]
+    pub build_cache: bool,
+}
+
+impl Default for CleanOptions {
+    fn default() -> Self {
+        Self {
+            containers: true,
+            images: true,
+            build_cache: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CleanResult {
+    pub containers_deleted: usize,
+    pub images_deleted: usize,
+    pub caches_deleted: usize,
+    pub reclaimed_bytes: u64,
+}
+
+pub fn preview_from_df(df: SystemDataUsageResponse) -> CleanPreview {
+    let bucket =
+        |total_c: Option<i64>, active_c: Option<i64>, total_s: Option<i64>, recl: Option<i64>| {
+            UsageBucket {
+                total_count: total_c.unwrap_or(0).max(0) as u64,
+                active_count: active_c.unwrap_or(0).max(0) as u64,
+                total_bytes: total_s.unwrap_or(0).max(0) as u64,
+                reclaimable_bytes: recl.unwrap_or(0).max(0) as u64,
+            }
+        };
+    let containers = df
+        .container_usage
+        .map(|u| bucket(u.total_count, u.active_count, u.total_size, u.reclaimable))
+        .unwrap_or_default();
+    let images = df
+        .image_usage
+        .map(|u| bucket(u.total_count, u.active_count, u.total_size, u.reclaimable))
+        .unwrap_or_default();
+    let build_cache = df
+        .build_cache_usage
+        .map(|u| bucket(u.total_count, u.active_count, u.total_size, u.reclaimable))
+        .unwrap_or_default();
+
+    let mut orphan_volumes = Vec::new();
+    let volumes = match df.volume_usage {
+        Some(u) => {
+            for item in u.items.unwrap_or_default() {
+                let ref_count = item
+                    .get("UsageData")
+                    .and_then(|d| d.get("RefCount"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if ref_count <= 0 {
+                    if let Some(name) = item.get("Name").and_then(|v| v.as_str()) {
+                        let size = item
+                            .get("UsageData")
+                            .and_then(|d| d.get("Size"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0)
+                            .max(0) as u64;
+                        orphan_volumes.push(OrphanVolume {
+                            name: name.to_string(),
+                            size_bytes: size,
+                        });
+                    }
+                }
+            }
+            bucket(u.total_count, u.active_count, u.total_size, u.reclaimable)
+        }
+        None => UsageBucket::default(),
+    };
+
+    let reclaimable_total_bytes =
+        containers.reclaimable_bytes + images.reclaimable_bytes + build_cache.reclaimable_bytes;
+
+    CleanPreview {
+        containers,
+        images,
+        build_cache,
+        volumes,
+        orphan_volumes,
+        reclaimable_total_bytes,
+    }
+}
+
 impl DockerService {
     /// Uses `DOCKER_HOST` or the platform default socket / named pipe.
     /// Does not connect yet; errors surface on first call.
@@ -560,6 +685,40 @@ impl DockerService {
         }
         Ok(b.build())
     }
+
+    pub async fn clean_preview(&self) -> Result<CleanPreview, DockerError> {
+        let df = self.client()?.df(None).await?;
+        Ok(preview_from_df(df))
+    }
+
+    /// Prunes stopped containers, unused images and/or build cache.
+    /// NEVER prunes volumes (prevents accidental data loss).
+    pub async fn clean_run(&self, opts: CleanOptions) -> Result<CleanResult, DockerError> {
+        let c = self.client()?;
+        let mut res = CleanResult::default();
+
+        if opts.containers {
+            let r = c.prune_containers(None).await?;
+            res.containers_deleted = r.containers_deleted.map_or(0, |v| v.len());
+            res.reclaimed_bytes += r.space_reclaimed.unwrap_or(0).max(0) as u64;
+        }
+        if opts.images {
+            let filters = HashMap::from([("dangling", vec!["false"])]);
+            let o = PruneImagesOptionsBuilder::new().filters(&filters).build();
+            let r = c.prune_images(Some(o)).await?;
+            res.images_deleted = r
+                .images_deleted
+                .map_or(0, |v| v.iter().filter(|i| i.deleted.is_some()).count());
+            res.reclaimed_bytes += r.space_reclaimed.unwrap_or(0).max(0) as u64;
+        }
+        if opts.build_cache {
+            let o = PruneBuildOptionsBuilder::new().all(true).build();
+            let r = c.prune_build(Some(o)).await?;
+            res.caches_deleted = r.caches_deleted.map_or(0, |v| v.len());
+            res.reclaimed_bytes += r.space_reclaimed.unwrap_or(0).max(0) as u64;
+        }
+        Ok(res)
+    }
 }
 
 #[cfg(test)]
@@ -687,5 +846,49 @@ mod tests {
             d.list(false).await,
             Err(DockerError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn clean_preview_excludes_volumes_from_reclaimable_total() {
+        use bollard::models::{
+            BuildCacheDiskUsage, ContainersDiskUsage, ImagesDiskUsage, VolumesDiskUsage,
+        };
+        let df = SystemDataUsageResponse {
+            container_usage: Some(ContainersDiskUsage {
+                total_count: Some(3),
+                active_count: Some(1),
+                reclaimable: Some(1000),
+                total_size: Some(2000),
+                items: None,
+            }),
+            image_usage: Some(ImagesDiskUsage {
+                total_count: Some(4),
+                active_count: Some(1),
+                reclaimable: Some(5000),
+                total_size: Some(9000),
+                items: None,
+            }),
+            build_cache_usage: Some(BuildCacheDiskUsage {
+                total_count: Some(2),
+                active_count: Some(0),
+                reclaimable: Some(3000),
+                total_size: Some(3000),
+                items: None,
+            }),
+            volume_usage: Some(VolumesDiskUsage {
+                total_count: Some(2),
+                active_count: Some(1),
+                reclaimable: Some(99999),
+                total_size: Some(100000),
+                items: Some(vec![
+                    serde_json::json!({ "Name": "orphan_vol", "UsageData": { "RefCount": 0, "Size": 99999 } }),
+                    serde_json::json!({ "Name": "used_vol", "UsageData": { "RefCount": 1, "Size": 1 } }),
+                ]),
+            }),
+        };
+        let p = preview_from_df(df);
+        assert_eq!(p.reclaimable_total_bytes, 9000);
+        assert_eq!(p.orphan_volumes.len(), 1);
+        assert_eq!(p.orphan_volumes[0].name, "orphan_vol");
     }
 }

@@ -81,8 +81,9 @@ Rules: AI output is **display-only**. First use shows the user exactly what will
 | POST | `/api/containers/{id}/actions/{start,stop,restart}` | ✅ F5 |
 | GET | `/api/containers/{id}/logs?tail=200` | ✅ F5 |
 | WS | `/api/containers/{id}/logs/ws?tail=100` | ✅ F5 |
-| POST | `/api/containers/{id}/diagnose` | F6 |
-| GET/PUT | `/api/settings/{ai,alerts}`, POST `/api/settings/alerts/test` | F6, F7 |
+| POST | `/api/containers/{id}/diagnose`, `GET .../diagnose/preview`, `GET .../diagnoses` | ✅ F6 |
+| GET/PUT | `/api/settings/ai`, `POST /api/settings/ai/test` | ✅ F6 |
+| GET/PUT | `/api/settings/alerts`, POST `/api/settings/alerts/test` | F7 |
 | GET/POST | `/api/clean/preview`, `/api/clean/run` | F8 |
 | GET/POST/DELETE | `/api/domains` | F9 |
 

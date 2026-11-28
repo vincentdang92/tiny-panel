@@ -8,6 +8,7 @@ use anyhow::{anyhow, bail, Result};
 use sysinfo::System;
 use tiny_core::format::{human_bytes, human_duration_vi, percent};
 
+use crate::ai;
 use crate::auth::{self, DEFAULT_ADMIN};
 use crate::docker::{ContainerView, DockerService};
 use crate::metrics::{Sampler, Snapshot};
@@ -197,6 +198,44 @@ pub async fn logs(container: &str, tail: usize, follow: bool) -> Result<()> {
             println!("{}", line.text);
         }
     }
+    Ok(())
+}
+
+pub async fn doctor(data_dir: &Path, container: &str) -> Result<()> {
+    let docker = DockerService::connect();
+    let ctx = docker.diagnostic_context(container).await?;
+    println!("=== Ngữ cảnh đã che bí mật ===");
+    println!("{}", ai::format_context(&ctx));
+
+    let db = Db::open_in_dir(data_dir)?;
+    let Some(cfg) = ai::load_config(&db)? else {
+        println!("ℹ Chưa cấu hình AI. Mở Web UI -> Cài đặt AI để nhập API Key (hoặc Ollama).");
+        return Ok(());
+    };
+    if cfg.provider.needs_key() && cfg.api_key.as_deref().unwrap_or("").is_empty() {
+        println!(
+            "ℹ Thiếu API Key cho {}. Mở Web UI -> Cài đặt AI.",
+            cfg.provider.as_str()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "=== Bác sĩ AI ({} / {}) ===",
+        cfg.provider.as_str(),
+        cfg.model
+    );
+    let reply = ai::diagnose(&cfg, &ctx).await?;
+    println!("{reply}");
+    let _ = db.save_diagnosis(
+        container,
+        &ctx.container,
+        cfg.provider.as_str(),
+        &cfg.model,
+        ctx.exit_code,
+        ctx.oom_killed,
+        &reply,
+    );
     Ok(())
 }
 

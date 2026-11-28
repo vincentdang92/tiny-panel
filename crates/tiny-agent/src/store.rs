@@ -17,7 +17,8 @@ pub const DB_FILE: &str = "tinypanel.db";
 const AUDIT_GENESIS: &str = "genesis";
 
 /// Append-only list. Never edit an applied migration; add a new one.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -51,7 +52,22 @@ CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
-"#];
+"#,
+    r#"
+CREATE TABLE diagnoses (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts             INTEGER NOT NULL,
+    container_id   TEXT NOT NULL,
+    container_name TEXT NOT NULL,
+    provider       TEXT NOT NULL,
+    model          TEXT NOT NULL,
+    exit_code      INTEGER,
+    oom_killed     INTEGER NOT NULL,
+    diagnosis      TEXT NOT NULL
+);
+CREATE INDEX diagnoses_container ON diagnoses (container_id, ts DESC);
+"#,
+];
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -85,6 +101,19 @@ pub struct AuditEntry {
     pub action: String,
     pub target: Option<String>,
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnosisRecord {
+    pub id: i64,
+    pub ts: i64,
+    pub container_id: String,
+    pub container_name: String,
+    pub provider: String,
+    pub model: String,
+    pub exit_code: Option<i64>,
+    pub oom_killed: bool,
+    pub diagnosis: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -146,6 +175,83 @@ impl Db {
     fn lock(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the lock cannot corrupt SQLite state; recover.
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // ---- settings ----
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // ---- diagnoses ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_diagnosis(
+        &self,
+        container_id: &str,
+        container_name: &str,
+        provider: &str,
+        model: &str,
+        exit_code: Option<i64>,
+        oom_killed: bool,
+        diagnosis: &str,
+    ) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO diagnoses (ts, container_id, container_name, provider, model, exit_code, oom_killed, diagnosis)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                now_unix(),
+                container_id,
+                container_name,
+                provider,
+                model,
+                exit_code,
+                i64::from(oom_killed),
+                diagnosis,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_diagnoses(&self, container_id: &str, limit: usize) -> Result<Vec<DiagnosisRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, container_id, container_name, provider, model, exit_code, oom_killed, diagnosis
+             FROM diagnoses WHERE container_id = ?1 OR container_name = ?1
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![container_id, limit as i64], |r| {
+            let oom: i64 = r.get(7)?;
+            Ok(DiagnosisRecord {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                container_id: r.get(2)?,
+                container_name: r.get(3)?,
+                provider: r.get(4)?,
+                model: r.get(5)?,
+                exit_code: r.get(6)?,
+                oom_killed: oom != 0,
+                diagnosis: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     // ---- admin ----

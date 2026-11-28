@@ -19,12 +19,13 @@ use serde_json::{json, Value};
 use sysinfo::System;
 use tokio::sync::mpsc;
 
+use crate::ai::{self, AiConfigUpdate, AiConfigView};
 use crate::auth::{self, sha256_hex, RateLimiter, SESSION_COOKIE, SESSION_TTL_SECS};
 use crate::commands;
 use crate::docker::{Action, ContainerDetail, ContainerView, DockerError, DockerService, LogLine};
 use crate::guard;
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
-use crate::store::{now_unix, AuditCheck, AuditEntry, Db};
+use crate::store::{now_unix, AuditCheck, AuditEntry, Db, DiagnosisRecord};
 use crate::ui;
 
 #[derive(Clone)]
@@ -110,6 +111,17 @@ pub fn router(state: AppState) -> Router {
             "/api/containers/{id}/actions/{action}",
             post(container_action),
         )
+        .route(
+            "/api/containers/{id}/diagnose/preview",
+            get(diagnose_preview),
+        )
+        .route("/api/containers/{id}/diagnose", post(diagnose_run))
+        .route("/api/containers/{id}/diagnoses", get(diagnose_history))
+        .route(
+            "/api/settings/ai",
+            get(get_ai_settings).put(put_ai_settings),
+        )
+        .route("/api/settings/ai/test", post(test_ai_settings))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -461,6 +473,102 @@ async fn container_action(
     Ok(Json(json!({ "ok": true })))
 }
 
+// ---- AI doctor & settings (F6) ----
+
+async fn get_ai_settings(State(st): State<AppState>) -> Result<Json<AiConfigView>, ApiError> {
+    let cfg = ai::load_config(&st.db)?;
+    Ok(Json(ai::config_view(cfg.as_ref())))
+}
+
+async fn put_ai_settings(
+    State(st): State<AppState>,
+    Json(body): Json<AiConfigUpdate>,
+) -> Result<Json<AiConfigView>, ApiError> {
+    let view = ai::save_config(&st.db, body)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "ai_settings_updated",
+        Some(view.provider.as_str()),
+        Some(&view.model),
+    );
+    Ok(Json(view))
+}
+
+async fn test_ai_settings(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let cfg = ai::load_config(&st.db)?
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Chưa cấu hình AI"))?;
+    let reply = ai::test_connection(&cfg)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "reply": reply })))
+}
+
+async fn diagnose_preview(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = st.docker.diagnostic_context(&id).await?;
+    let formatted = ai::format_context(&ctx);
+    let cfg = ai::load_config(&st.db)?;
+    let consent_given = cfg.as_ref().is_some_and(|c| c.consent_given);
+    Ok(Json(json!({
+        "context": ctx,
+        "formatted": formatted,
+        "consent_given": consent_given,
+    })))
+}
+
+async fn diagnose_run(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<DiagnosisRecord>, ApiError> {
+    let cfg = ai::load_config(&st.db)?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Chưa cấu hình AI. Vào Cài đặt AI để nhập API Key.",
+        )
+    })?;
+    let ctx = st.docker.diagnostic_context(&id).await?;
+    let reply = ai::diagnose(&cfg, &ctx)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let _ = ai::mark_consent(&st.db);
+    let rec_id = st.db.save_diagnosis(
+        &id,
+        &ctx.container,
+        cfg.provider.as_str(),
+        &cfg.model,
+        ctx.exit_code,
+        ctx.oom_killed,
+        &reply,
+    )?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "container_diagnose",
+        Some(&ctx.container),
+        Some(cfg.provider.as_str()),
+    );
+    Ok(Json(DiagnosisRecord {
+        id: rec_id,
+        ts: now_unix(),
+        container_id: id,
+        container_name: ctx.container,
+        provider: cfg.provider.as_str().to_string(),
+        model: cfg.model,
+        exit_code: ctx.exit_code,
+        oom_killed: ctx.oom_killed,
+        diagnosis: reply,
+    }))
+}
+
+async fn diagnose_history(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<DiagnosisRecord>>, ApiError> {
+    Ok(Json(st.db.list_diagnoses(&id, 10)?))
+}
+
 // ---- startup ----
 
 pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
@@ -798,6 +906,39 @@ mod tests {
         assert_eq!(send(&app, live()).await.0, StatusCode::SERVICE_UNAVAILABLE);
         st.metrics.set_latest(metrics::Sampler::new().sample());
         assert_eq!(send(&app, live()).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ai_settings_api_masks_key() {
+        let app = router(test_state());
+        let cookie = login(&app).await;
+
+        let (status, _, v) = send(
+            &app,
+            req("GET", "/api/settings/ai")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["configured"], false);
+
+        let (status, _, v) = send(
+            &app,
+            req("PUT", "/api/settings/ai")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "provider": "gemini", "api_key": "AIzaSySecret123456" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["configured"], true);
+        assert_eq!(v["key_preview"], "AIza...3456");
+        assert!(v.get("api_key").is_none());
     }
 
     #[test]

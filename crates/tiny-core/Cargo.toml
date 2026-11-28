@@ -1,0 +1,11 @@
+[package]
+name = "tiny-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared core for TinyPanel: secret redaction, log slicing, diagnostics context"
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true

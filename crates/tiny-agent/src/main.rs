@@ -1,0 +1,42 @@
+//! `tiny` — TinyPanel agent and CLI.
+
+mod cli;
+mod server;
+
+use anyhow::{bail, Result};
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+use cli::{Cli, Command, DomainCmd};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Serve { bind } => server::serve(bind).await,
+        Command::Version => {
+            println!("tiny {}", tiny_core::VERSION);
+            Ok(())
+        }
+        Command::Status => not_yet("status", "F4/F10"),
+        Command::Doctor { container } => not_yet(&format!("doctor {container}"), "F6"),
+        Command::Logs { container, .. } => not_yet(&format!("logs {container}"), "F5"),
+        Command::Clean { .. } => not_yet("clean", "F8"),
+        Command::Domain { cmd } => match cmd {
+            DomainCmd::Add { .. } | DomainCmd::Rm { .. } | DomainCmd::Ls => not_yet("domain", "F9"),
+        },
+        Command::ResetPassword => not_yet("reset-password", "F3"),
+        Command::Uninstall => not_yet("uninstall", "F1"),
+    }
+}
+
+/// Placeholder for commands scheduled in docs/v0.1-scope.md.
+fn not_yet(cmd: &str, feature: &str) -> Result<()> {
+    bail!("`tiny {cmd}` chưa được triển khai (xem {feature} trong docs/v0.1-scope.md)")
+}

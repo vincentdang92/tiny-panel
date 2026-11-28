@@ -78,6 +78,14 @@ CREATE TABLE alerts (
 );
 CREATE INDEX alerts_ts ON alerts (ts DESC);
 "#,
+    r#"
+CREATE TABLE domains (
+    domain         TEXT PRIMARY KEY,
+    container_name TEXT NOT NULL,
+    container_port INTEGER NOT NULL,
+    created_at     INTEGER NOT NULL
+);
+"#,
 ];
 
 pub fn now_unix() -> i64 {
@@ -135,6 +143,14 @@ pub struct AlertRecord {
     pub target: String,
     pub message: String,
     pub sent: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainRecord {
+    pub domain: String,
+    pub container_name: String,
+    pub container_port: u16,
+    pub created_at: i64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -300,6 +316,45 @@ impl Db {
                 target: r.get(3)?,
                 message: r.get(4)?,
                 sent: sent != 0,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    // ---- domains ----
+
+    pub fn upsert_domain(&self, domain: &str, container: &str, port: u16) -> Result<()> {
+        self.lock().execute(
+            "INSERT INTO domains (domain, container_name, container_port, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(domain) DO UPDATE SET
+               container_name = excluded.container_name,
+               container_port = excluded.container_port",
+            params![domain, container, i64::from(port), now_unix()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_domain(&self, domain: &str) -> Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM domains WHERE domain = ?1", params![domain])?;
+        Ok(n > 0)
+    }
+
+    pub fn list_domains(&self) -> Result<Vec<DomainRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT domain, container_name, container_port, created_at
+             FROM domains ORDER BY domain ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let p: i64 = r.get(2)?;
+            Ok(DomainRecord {
+                domain: r.get(0)?,
+                container_name: r.get(1)?,
+                container_port: p.clamp(1, 65535) as u16,
+                created_at: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)

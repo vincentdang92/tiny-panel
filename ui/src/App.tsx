@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import { Activity, Bell, Box, FileClock, Heart, KeyRound, LogOut, Server, Sparkles, Trash2 } from "lucide-preact";
+import { Activity, Bell, Box, FileClock, Globe, Heart, KeyRound, LogOut, Server, Sparkles, Trash2 } from "lucide-preact";
 import {
   api,
   ApiErr,
@@ -17,9 +17,10 @@ import { Audit } from "./components/Audit";
 import { AiSettings } from "./components/AiSettings";
 import { Alerts } from "./components/Alerts";
 import { Clean } from "./components/Clean";
+import { Domains } from "./components/Domains";
 import { PasswordModal } from "./components/PasswordModal";
 
-type Tab = "dashboard" | "containers" | "alerts" | "clean" | "audit" | "settings";
+type Tab = "dashboard" | "containers" | "domains" | "alerts" | "clean" | "audit" | "settings";
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
@@ -117,6 +118,7 @@ export function App() {
                 [
                   ["dashboard", "Tổng quan", Activity],
                   ["containers", "Container", Box],
+                  ["domains", "Domain", Globe],
                   ["alerts", "Cảnh báo", Bell],
                   ["clean", "Dọn ổ đĩa", Trash2],
                   ["audit", "Nhật ký", FileClock],
@@ -193,6 +195,7 @@ export function App() {
             onOpenAiSettings={() => setTab("settings")}
           />
         )}
+        {tab === "domains" && <Domains containers={containers} />}
         {tab === "alerts" && <Alerts />}
         {tab === "clean" && <Clean />}
         {tab === "audit" && <Audit />}

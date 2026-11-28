@@ -174,6 +174,19 @@ export interface CleanResult {
   reclaimed_bytes: number;
 }
 
+export interface DomainRecord {
+  domain: string;
+  container_name: string;
+  container_port: number;
+  created_at: number;
+}
+
+export interface DomainsResponse {
+  mode: string;
+  caddy_running: boolean;
+  domains: DomainRecord[];
+}
+
 export class ApiErr extends Error {
   status: number;
   constructor(status: number, message: string) {

@@ -3,6 +3,7 @@
 mod ai;
 mod alerts;
 mod auth;
+mod caddy;
 mod cli;
 mod commands;
 mod docker;
@@ -38,6 +39,7 @@ async fn main() -> Result<()> {
                 allow_hosts,
                 data_dir: cli.data_dir,
                 secure_cookie,
+                mode: cli.mode,
             })
             .await
         }
@@ -58,7 +60,19 @@ async fn main() -> Result<()> {
         Command::Doctor { container } => commands::doctor(&cli.data_dir, &container).await,
         Command::Clean { yes } => commands::clean(yes).await,
         Command::Domain { cmd } => match cmd {
-            DomainCmd::Add { .. } | DomainCmd::Rm { .. } | DomainCmd::Ls => not_yet("domain", "F9"),
+            DomainCmd::Add {
+                domain,
+                container,
+                port,
+                force,
+            } => {
+                commands::domain_add(&cli.data_dir, &cli.mode, &domain, &container, port, force)
+                    .await
+            }
+            DomainCmd::Rm { domain } => {
+                commands::domain_rm(&cli.data_dir, &cli.mode, &domain).await
+            }
+            DomainCmd::Ls => commands::domain_ls(&cli.data_dir).await,
         },
         Command::Uninstall => not_yet("uninstall", "F1"),
     }

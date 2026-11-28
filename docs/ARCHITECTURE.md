@@ -85,7 +85,7 @@ Rules: AI output is **display-only**. First use shows the user exactly what will
 | GET/PUT | `/api/settings/ai`, `POST /api/settings/ai/test` | ✅ F6 |
 | GET/PUT | `/api/settings/alerts`, `POST /api/settings/alerts/test`, `GET /api/alerts` | ✅ F7 |
 | GET/POST | `/api/clean/preview`, `/api/clean/run` | ✅ F8 |
-| GET/POST/DELETE | `/api/domains` | F9 |
+| GET/POST/DELETE | `/api/domains`, `/api/domains/{domain}` | ✅ F9 |
 
 Every request passes the Host/Origin guard ([guard.rs](../crates/tiny-agent/src/guard.rs)): `Host` must be an allowed name (localhost, 127.0.0.1, ::1, bind IP, `--allow-host`), and any `Origin` must match too. This blocks DNS rebinding, CSRF and cross-site WebSocket hijacking.
 Container refs are validated (`[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`) before reaching the Docker API.

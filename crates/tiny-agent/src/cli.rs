@@ -16,6 +16,10 @@ pub struct Cli {
     )]
     pub data_dir: PathBuf,
 
+    /// Chế độ hoạt động: standalone (VPS trắng, có Caddy) hoặc sidecar (chạy kèm panel khác)
+    #[arg(long, global = true, env = "TINY_MODE", default_value = "sidecar")]
+    pub mode: String,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -82,6 +86,9 @@ pub enum DomainCmd {
         container: String,
         #[arg(long)]
         port: u16,
+        /// Bỏ qua kiểm tra IP DNS (dùng khi bật Cloudflare Proxy)
+        #[arg(long)]
+        force: bool,
     },
     /// Gỡ domain
     Rm { domain: String },

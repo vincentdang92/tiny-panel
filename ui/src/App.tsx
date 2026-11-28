@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import { Activity, Box, FileClock, Heart, KeyRound, LogOut, Server } from "lucide-preact";
+import { Activity, Box, FileClock, Heart, KeyRound, LogOut, Server, Sparkles } from "lucide-preact";
 import {
   api,
   ApiErr,
@@ -14,9 +14,10 @@ import { Login } from "./components/Login";
 import { Dashboard } from "./components/Dashboard";
 import { Containers } from "./components/Containers";
 import { Audit } from "./components/Audit";
+import { AiSettings } from "./components/AiSettings";
 import { PasswordModal } from "./components/PasswordModal";
 
-type Tab = "dashboard" | "containers" | "audit";
+type Tab = "dashboard" | "containers" | "audit" | "settings";
 
 export function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
@@ -115,6 +116,7 @@ export function App() {
                   ["dashboard", "Tổng quan", Activity],
                   ["containers", "Container", Box],
                   ["audit", "Nhật ký", FileClock],
+                  ["settings", "Cài đặt AI", Sparkles],
                 ] as const
               ).map(([k, label, Icon]) => (
                 <button
@@ -184,9 +186,11 @@ export function App() {
             selectedId={selectedContainer}
             onSelect={setSelectedContainer}
             onRefresh={fetchContainers}
+            onOpenAiSettings={() => setTab("settings")}
           />
         )}
         {tab === "audit" && <Audit />}
+        {tab === "settings" && <AiSettings />}
       </main>
 
       <footer class="border-t border-zinc-900 py-3 px-4 text-xs text-zinc-500">

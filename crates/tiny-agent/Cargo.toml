@@ -29,6 +29,7 @@ sha2.workspace = true
 getrandom.workspace = true
 rust-embed = "8.14.0"
 mime_guess = "2.0.5"
+reqwest = { version = "0.13.3", default-features = false, features = ["rustls", "json"] }
 
 [dev-dependencies]
 tower.workspace = true

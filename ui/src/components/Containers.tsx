@@ -11,8 +11,17 @@ import {
   Terminal,
   Trash2,
 } from "lucide-preact";
-import { api, ApiErr, wsUrl, type ContainerDetail, type ContainerView, type LogLine } from "../api";
-import { formatBytes, stateBadge } from "../format";
+import {
+  api,
+  ApiErr,
+  wsUrl,
+  type ContainerDetail,
+  type ContainerView,
+  type DiagnosePreview,
+  type DiagnosisRecord,
+  type LogLine,
+} from "../api";
+import { formatBytes, formatTime, stateBadge } from "../format";
 
 interface Props {
   containers: ContainerView[];
@@ -20,9 +29,17 @@ interface Props {
   selectedId: string | null;
   onSelect: (id: string | null) => void;
   onRefresh: () => void;
+  onOpenAiSettings: () => void;
 }
 
-export function Containers({ containers, dockerError, selectedId, onSelect, onRefresh }: Props) {
+export function Containers({
+  containers,
+  dockerError,
+  selectedId,
+  onSelect,
+  onRefresh,
+  onOpenAiSettings,
+}: Props) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "running" | "stopped">("all");
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -64,6 +81,7 @@ export function Containers({ containers, dockerError, selectedId, onSelect, onRe
         id={selectedId}
         onBack={() => onSelect(null)}
         onRefresh={onRefresh}
+        onOpenAiSettings={onOpenAiSettings}
       />
     );
   }
@@ -239,13 +257,15 @@ function ContainerDetailView({
   id,
   onBack,
   onRefresh,
+  onOpenAiSettings,
 }: {
   id: string;
   onBack: () => void;
   onRefresh: () => void;
+  onOpenAiSettings: () => void;
 }) {
   const [detail, setDetail] = useState<ContainerDetail | null>(null);
-  const [tab, setTab] = useState<"logs" | "info">("logs");
+  const [tab, setTab] = useState<"logs" | "info" | "doctor">("logs");
   const [lines, setLines] = useState<LogLine[]>([]);
   const [streamFilter, setStreamFilter] = useState<"all" | "stderr" | "stdout">("all");
   const [logSearch, setLogSearch] = useState("");
@@ -356,11 +376,10 @@ function ContainerDetailView({
 
         <div class="flex items-center gap-2">
           <button
-            disabled
-            title="Tính năng F6 đang phát triển"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs text-zinc-500 cursor-not-allowed"
+            onClick={() => setTab("doctor")}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-xs font-medium text-emerald-300 cursor-pointer"
           >
-            <Stethoscope size={14} /> Tại sao app chết? (F6 sắp có)
+            <Stethoscope size={14} /> Tại sao app chết?
           </button>
           {detail?.state !== "running" ? (
             <button
@@ -396,6 +415,7 @@ function ContainerDetailView({
         {(
           [
             ["logs", "Log realtime"],
+            ["doctor", "🩺 Bác sĩ AI"],
             ["info", `Thông số & Biến môi trường (${detail?.env.length ?? 0})`],
           ] as const
         ).map(([k, label]) => (
@@ -493,6 +513,8 @@ function ContainerDetailView({
             )}
           </div>
         </div>
+      ) : tab === "doctor" ? (
+        <DoctorPanel id={id} onOpenAiSettings={onOpenAiSettings} />
       ) : (
         detail && (
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -540,6 +562,128 @@ function ContainerDetailView({
             </div>
           </div>
         )
+      )}
+    </div>
+  );
+}
+
+function DoctorPanel({
+  id,
+  onOpenAiSettings,
+}: {
+  id: string;
+  onOpenAiSettings: () => void;
+}) {
+  const [preview, setPreview] = useState<DiagnosePreview | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
+  const [history, setHistory] = useState<DiagnosisRecord[]>([]);
+  const [running, setRunning] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    api<DiagnosePreview>(`/api/containers/${encodeURIComponent(id)}/diagnose/preview`)
+      .then((p) => {
+        setPreview(p);
+        if (!p.consent_given) setShowPreview(true);
+      })
+      .catch((e) => setErr(e instanceof ApiErr ? e.message : "Không lấy được ngữ cảnh"));
+    api<DiagnosisRecord[]>(`/api/containers/${encodeURIComponent(id)}/diagnoses`)
+      .then(setHistory)
+      .catch(() => {});
+  }, [id]);
+
+  async function run() {
+    setRunning(true);
+    setErr(null);
+    try {
+      const rec = await api<DiagnosisRecord>(`/api/containers/${encodeURIComponent(id)}/diagnose`, {
+        method: "POST",
+      });
+      setHistory((prev) => [rec, ...prev]);
+      setShowPreview(false);
+    } catch (e) {
+      setErr(e instanceof ApiErr ? e.message : "Chẩn đoán thất bại");
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <div class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+        <div>
+          <h3 class="text-sm font-semibold text-zinc-100">Chẩn đoán lỗi bằng AI</h3>
+          <p class="text-xs text-zinc-400 mt-0.5">
+            Tự gom exit code, biến môi trường (đã che bí mật) và log đầu/cuối đã lọc trùng.
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            onClick={() => setShowPreview((v) => !v)}
+            class="px-3 py-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300 cursor-pointer"
+          >
+            {showPreview ? "Ẩn dữ liệu sẽ gửi" : "Xem dữ liệu sẽ gửi"}
+          </button>
+          <button
+            disabled={running}
+            onClick={run}
+            class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+          >
+            <Stethoscope size={14} />
+            {running ? "Đang phân tích…" : "Gửi AI phân tích"}
+          </button>
+        </div>
+      </div>
+
+      {err && (
+        <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-300 flex flex-wrap items-center justify-between gap-2">
+          <span>{err}</span>
+          {err.includes("Cài đặt AI") && (
+            <button
+              onClick={onOpenAiSettings}
+              class="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-100 cursor-pointer"
+            >
+              Mở Cài đặt AI
+            </button>
+          )}
+        </div>
+      )}
+
+      {showPreview && preview && (
+        <div class="rounded-xl border border-amber-500/30 bg-zinc-950 p-3 space-y-2">
+          <div class="text-xs text-amber-300">
+            Dữ liệu chính xác sẽ được gửi tới nhà cung cấp AI (mật khẩu/token đã được che):
+          </div>
+          <pre class="max-h-64 overflow-auto text-[11px] leading-5 text-zinc-300 font-mono whitespace-pre-wrap break-all">
+            {preview.formatted}
+          </pre>
+        </div>
+      )}
+
+      {history.length === 0 ? (
+        <div class="rounded-xl border border-zinc-800 bg-zinc-900/30 p-6 text-center text-xs text-zinc-500">
+          Chưa có kết quả chẩn đoán nào cho container này. Bấm "Gửi AI phân tích" ở trên.
+        </div>
+      ) : (
+        <div class="space-y-3">
+          {history.map((rec) => (
+            <div key={rec.id} class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 border-b border-zinc-800 pb-2">
+                <span class="font-mono text-emerald-400">
+                  {rec.provider} · {rec.model}
+                </span>
+                <span>
+                  {formatTime(rec.ts)}
+                  {rec.exit_code != null ? ` · exit ${rec.exit_code}` : ""}
+                  {rec.oom_killed ? " · OOMKilled" : ""}
+                </span>
+              </div>
+              <pre class="whitespace-pre-wrap text-xs leading-relaxed text-zinc-200 font-sans">
+                {rec.diagnosis}
+              </pre>
+            </div>
+          ))}
+        </div>
       )}
     </div>
   );

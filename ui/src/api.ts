@@ -96,6 +96,35 @@ export interface AuditVerify {
   broken_at?: number;
 }
 
+export type AiProvider = "gemini" | "openai" | "anthropic" | "ollama";
+
+export interface AiConfigView {
+  configured: boolean;
+  provider: AiProvider;
+  model: string;
+  base_url: string | null;
+  has_key: boolean;
+  key_preview: string | null;
+  consent_given: boolean;
+}
+
+export interface DiagnosePreview {
+  formatted: string;
+  consent_given: boolean;
+}
+
+export interface DiagnosisRecord {
+  id: number;
+  ts: number;
+  container_id: string;
+  container_name: string;
+  provider: string;
+  model: string;
+  exit_code: number | null;
+  oom_killed: boolean;
+  diagnosis: string;
+}
+
 export class ApiErr extends Error {
   status: number;
   constructor(status: number, message: string) {

@@ -1,5 +1,6 @@
 //! `tiny` — TinyPanel agent and CLI.
 
+mod ai;
 mod auth;
 mod cli;
 mod commands;
@@ -53,7 +54,7 @@ async fn main() -> Result<()> {
             username,
             password_stdin,
         } => commands::reset_password(&cli.data_dir, username, password_stdin),
-        Command::Doctor { container } => not_yet(&format!("doctor {container}"), "F6"),
+        Command::Doctor { container } => commands::doctor(&cli.data_dir, &container).await,
         Command::Clean { .. } => not_yet("clean", "F8"),
         Command::Domain { cmd } => match cmd {
             DomainCmd::Add { .. } | DomainCmd::Rm { .. } | DomainCmd::Ls => not_yet("domain", "F9"),

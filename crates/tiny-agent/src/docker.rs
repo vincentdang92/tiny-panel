@@ -17,6 +17,7 @@ use bollard::Docker;
 use futures_util::future::join_all;
 use futures_util::StreamExt;
 use serde::Serialize;
+use tiny_core::diagnose::DiagnosticContext;
 use tiny_core::redact::redact_env_value;
 use tokio::sync::mpsc;
 
@@ -498,6 +499,51 @@ impl DockerService {
             lines.push(item?);
         }
         Ok(lines)
+    }
+
+    /// Inspects a container + grabs its last logs and wraps everything into a
+    /// redacted [`DiagnosticContext`] ready for the AI doctor.
+    pub async fn diagnostic_context(&self, id: &str) -> Result<DiagnosticContext, DockerError> {
+        validate_ref(id)?;
+        let raw = self.client()?.inspect_container(id, None).await?;
+        let raw_env: Vec<String> = raw
+            .config
+            .as_ref()
+            .and_then(|c| c.env.clone())
+            .unwrap_or_default();
+        let detail = ContainerDetail::from_inspect(raw);
+        let mem_usage = if detail.state == "running" {
+            self.memory_usage(&detail.id).await.ok()
+        } else {
+            None
+        };
+        let log_text = match self.tail_logs(&detail.id, 400).await {
+            Ok(lines) => lines
+                .into_iter()
+                .map(|l| {
+                    if l.stream == "stderr" {
+                        format!("[stderr] {}", l.text)
+                    } else {
+                        l.text
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(_) => String::new(),
+        };
+
+        let mut b = DiagnosticContext::builder(detail.name, detail.image)
+            .oom_killed(detail.oom_killed)
+            .restart_count(detail.restart_count.max(0) as u64)
+            .memory(detail.mem_limit, mem_usage)
+            .env_raw(raw_env.iter().map(|s| s.as_str()))
+            .ports(detail.ports)
+            .networks(detail.networks)
+            .log(log_text);
+        if let Some(code) = detail.exit_code {
+            b = b.exit_code(code);
+        }
+        Ok(b.build())
     }
 }
 

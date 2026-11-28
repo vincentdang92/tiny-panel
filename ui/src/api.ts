@@ -187,6 +187,22 @@ export interface DomainsResponse {
   domains: DomainRecord[];
 }
 
+export interface AppTemplate {
+  id: string;
+  name: string;
+  description: string;
+  default_port: number;
+  ram_hint: string;
+  compose_yml: string;
+  env_text: string;
+}
+
+export interface StackInfo {
+  name: string;
+  compose_yml: string;
+  env_text: string;
+}
+
 export class ApiErr extends Error {
   status: number;
   constructor(status: number, message: string) {

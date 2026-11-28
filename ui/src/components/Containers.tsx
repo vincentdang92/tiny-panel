@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Download,
   Play,
+  Plus,
   RefreshCw,
   RotateCw,
   Search,
@@ -20,8 +21,10 @@ import {
   type DiagnosePreview,
   type DiagnosisRecord,
   type LogLine,
+  type StackInfo,
 } from "../api";
 import { formatBytes, formatTime, stateBadge } from "../format";
+import { DeployModal } from "./DeployModal";
 
 interface Props {
   containers: ContainerView[];
@@ -44,6 +47,14 @@ export function Containers({
   const [filter, setFilter] = useState<"all" | "running" | "stopped">("all");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
+  const [showDeploy, setShowDeploy] = useState(false);
+  const [editStack, setEditStack] = useState<StackInfo | null>(null);
+  const [stacks, setStacks] = useState<StackInfo[]>([]);
+
+  const loadStacks = () => {
+    api<StackInfo[]>("/api/stacks").then(setStacks).catch(() => {});
+  };
+  useEffect(loadStacks, []);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -125,6 +136,15 @@ export function Containers({
             class="p-1.5 rounded-lg border border-zinc-800 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/60 transition cursor-pointer"
           >
             <RefreshCw size={15} />
+          </button>
+          <button
+            onClick={() => {
+              setEditStack(null);
+              setShowDeploy(true);
+            }}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white cursor-pointer"
+          >
+            <Plus size={14} /> Deploy App
           </button>
         </div>
       </div>
@@ -248,6 +268,53 @@ export function Containers({
             </tbody>
           </table>
         </div>
+      )}
+
+      {stacks.length > 0 && (
+        <div class="rounded-xl border border-zinc-800 bg-zinc-900/30 p-4 space-y-2.5">
+          <h3 class="text-xs font-semibold text-zinc-300">Stacks đã deploy từ TinyPanel</h3>
+          <div class="flex flex-wrap gap-2">
+            {stacks.map((s) => (
+              <div
+                key={s.name}
+                class="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs"
+              >
+                <span class="font-mono text-zinc-200">{s.name}</span>
+                <button
+                  onClick={() => {
+                    setEditStack(s);
+                    setShowDeploy(true);
+                  }}
+                  class="text-emerald-400 hover:underline cursor-pointer"
+                >
+                  Sửa
+                </button>
+                <button
+                  onClick={async () => {
+                    if (!confirm(`Gỡ stack "${s.name}"? (Volume dữ liệu vẫn được giữ lại)`)) return;
+                    await api(`/api/stacks/${encodeURIComponent(s.name)}`, { method: "DELETE" });
+                    loadStacks();
+                    onRefresh();
+                  }}
+                  class="text-rose-400 hover:underline cursor-pointer"
+                >
+                  Gỡ
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {showDeploy && (
+        <DeployModal
+          initialStack={editStack}
+          onClose={() => setShowDeploy(false)}
+          onDeployed={() => {
+            loadStacks();
+            onRefresh();
+          }}
+        />
       )}
     </div>
   );

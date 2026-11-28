@@ -25,6 +25,7 @@ use crate::docker::{Action, ContainerDetail, ContainerView, DockerError, DockerS
 use crate::guard;
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
 use crate::store::{now_unix, AuditCheck, AuditEntry, Db};
+use crate::ui;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -116,6 +117,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/auth/status", get(auth_status))
         .merge(protected)
+        .fallback(ui::serve_asset)
         .layer(middleware::from_fn_with_state(state.clone(), guard_layer))
         .with_state(state)
 }
@@ -602,6 +604,29 @@ mod tests {
             send(&app, req("GET", "/api/health").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn ui_index_is_embedded_and_api_404_is_not_masked() {
+        let app = router(test_state());
+        let resp = app
+            .clone()
+            .oneshot(req("GET", "/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(ct.contains("text/html"), "unexpected content-type: {ct}");
+
+        let resp = app
+            .oneshot(
+                req("GET", "/api/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

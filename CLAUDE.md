@@ -26,7 +26,7 @@ Release: bump `version` in root `Cargo.toml` → commit → `git tag v<version>`
 ```text
 crates/tiny-core/    pure logic, no I/O: redact.rs, diagnose.rs (log slicing, context), prompt.rs
 crates/tiny-agent/   binary `tiny`: cli.rs (clap), server.rs (axum), later docker/, metrics/, alerts/, ai/
-ui/                  (planned) Preact + TS + Tailwind, embedded via rust-embed
+ui/                  Preact + TS + Tailwind (build `cd ui && npm ci && npm run build`), embedded via rust-embed
 installer/           (planned) install.sh + systemd unit
 docs/                scope, architecture, product; docs/archive = old specs, do not follow
 ```

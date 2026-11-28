@@ -27,6 +27,8 @@ rusqlite.workspace = true
 argon2.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
+rust-embed = "8.14.0"
+mime_guess = "2.0.5"
 
 [dev-dependencies]
 tower.workspace = true

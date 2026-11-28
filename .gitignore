@@ -1,4 +1,5 @@
 /target
+/dist
 **/*.rs.bk
 /ui/node_modules
 /ui/dist

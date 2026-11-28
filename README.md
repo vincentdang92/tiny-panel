@@ -1,12 +1,45 @@
 # TinyPanel
 
-> Panel Docker siêu nhẹ cho VPS 1GB, có bác sĩ AI. **Đang phát triển — v0.1 chưa phát hành.**
+> Panel Docker siêu nhẹ cho VPS 1GB, có bác sĩ AI. **Bản alpha — hiện có CLI + API, panel web đang phát triển.**
 
-- 🪶 Overhead < 50MB RAM, một file binary `tiny`
-- 🩺 "Tại sao app chết?" — AI chẩn đoán bằng tiếng Việt, tự che mật khẩu/token
-- 📣 Telegram báo ngay khi container chết/OOM, kèm nguyên nhân
-- 🧹 Dọn ổ đĩa 1 click, 🔒 domain + SSL tự động (Caddy)
-- 🤝 Chạy kèm aaPanel / Coolify / Dokploy (chế độ Sidecar)
+- 🪶 Một file binary tĩnh ~5MB, **RAM ~5MB** khi chạy (bản release)
+- 🩺 "Tại sao app chết?" — AI chẩn đoán bằng tiếng Việt, tự che mật khẩu/token *(đang làm)*
+- 📣 Telegram báo ngay khi container chết/OOM, kèm nguyên nhân *(đang làm)*
+- 🧹 Dọn ổ đĩa 1 click, 🔒 domain + SSL tự động (Caddy) *(đang làm)*
+- 🤝 Chạy kèm aaPanel / Coolify / Dokploy (chế độ Sidecar, chỉ giám sát)
+
+## Cài đặt
+
+Ubuntu / Debian / Alpine… (x86_64 hoặc aarch64), cần root:
+
+```sh
+curl -fsSL https://github.com/vincentdang92/tiny-panel/releases/latest/download/install.sh | sudo sh
+```
+
+Installer sẽ: tải binary đúng kiến trúc → **kiểm tra SHA-256** → cài vào `/usr/local/bin/tiny` → tạo service systemd `tiny-agent` (giới hạn 64MB RAM) → in mật khẩu admin lần đầu.
+
+| Tuỳ chọn | Lệnh |
+|---|---|
+| Cài kèm Docker (VPS trắng) | `curl -fsSL …/install.sh \| sudo sh -s -- --with-docker` |
+| Cài phiên bản cụ thể | `… \| sudo sh -s -- --version v0.1.0-alpha.1` |
+| Nâng cấp | chạy lại lệnh cài (giữ nguyên dữ liệu) |
+| Gỡ cài (giữ dữ liệu) | `… \| sudo sh -s -- --uninstall` |
+| Gỡ sạch | `… \| sudo sh -s -- --uninstall --purge` |
+
+## Sử dụng
+
+```sh
+sudo tiny status                  # CPU/RAM/ổ đĩa + danh sách container
+sudo tiny logs <container> -f     # log realtime
+sudo tiny reset-password          # quên mật khẩu admin
+```
+
+Panel chỉ lắng nghe `127.0.0.1:7878`. Truy cập từ máy bạn qua SSH tunnel:
+
+```sh
+ssh -L 7878:127.0.0.1:7878 root@<IP-VPS>
+# rồi mở http://localhost:7878/api/health
+```
 
 Xem [phạm vi v0.1](docs/v0.1-scope.md) · [kiến trúc](docs/ARCHITECTURE.md) · [định hướng](docs/PRODUCT.md).
 
@@ -14,8 +47,10 @@ Xem [phạm vi v0.1](docs/v0.1-scope.md) · [kiến trúc](docs/ARCHITECTURE.md)
 
 ```sh
 cargo test --workspace
-cargo run -p tiny-agent -- serve   # http://127.0.0.1:7878/api/health
+cargo run -p tiny-agent -- --data-dir ./data serve   # http://127.0.0.1:7878
 ```
+
+Phát hành: tăng `version` trong `Cargo.toml`, commit, rồi `git tag vX.Y.Z && git push --tags` — GitHub Actions build bản tĩnh (musl) cho x86_64 + aarch64 và tạo Release.
 
 ## Ủng hộ
 Nếu TinyPanel giúp ích cho bạn: GitHub Sponsors · Ko-fi · QR MoMo/ngân hàng *(sẽ cập nhật link)*.

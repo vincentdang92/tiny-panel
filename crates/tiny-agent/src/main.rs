@@ -10,6 +10,7 @@ mod docker;
 mod guard;
 mod metrics;
 mod server;
+mod stacks;
 mod store;
 mod ui;
 

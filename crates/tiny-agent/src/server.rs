@@ -30,6 +30,7 @@ use crate::docker::{
 };
 use crate::guard;
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
+use crate::stacks::{self, AppTemplate, DeployStackRequest, StackInfo};
 use crate::store::{
     now_unix, AlertRecord, AuditCheck, AuditEntry, Db, DiagnosisRecord, DomainRecord,
 };
@@ -144,6 +145,10 @@ pub fn router(state: AppState) -> Router {
             "/api/domains/{domain}",
             axum::routing::delete(delete_domain),
         )
+        .route("/api/templates", get(list_templates))
+        .route("/api/stacks/convert-run", post(convert_docker_run))
+        .route("/api/stacks", get(list_stacks).post(deploy_stack))
+        .route("/api/stacks/{name}", axum::routing::delete(delete_stack))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -725,6 +730,55 @@ async fn delete_domain(
             .audit_best_effort(&current_actor(&st), "domain_removed", Some(&domain), None);
     }
     Ok(Json(json!({ "ok": deleted })))
+}
+
+// ---- stacks & templates ----
+
+async fn list_templates() -> Json<Vec<AppTemplate>> {
+    Json(stacks::templates())
+}
+
+#[derive(Debug, Deserialize)]
+struct ConvertRunRequest {
+    command: String,
+}
+
+async fn convert_docker_run(Json(body): Json<ConvertRunRequest>) -> Result<Json<Value>, ApiError> {
+    let out = tiny_core::compose::docker_run_to_compose(&body.command)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "name": out.service_name,
+        "compose_yml": out.compose_yml,
+    })))
+}
+
+async fn list_stacks(State(st): State<AppState>) -> Result<Json<Vec<StackInfo>>, ApiError> {
+    Ok(Json(stacks::list_stacks(&st.data_dir)?))
+}
+
+async fn deploy_stack(
+    State(st): State<AppState>,
+    Json(body): Json<DeployStackRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let name = body.name.clone();
+    let output = stacks::deploy_stack(&st.data_dir, body)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db
+        .audit_best_effort(&current_actor(&st), "stack_deploy", Some(&name), None);
+    Ok(Json(json!({ "ok": true, "output": output })))
+}
+
+async fn delete_stack(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let output = stacks::remove_stack(&st.data_dir, &name)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db
+        .audit_best_effort(&current_actor(&st), "stack_down", Some(&name), None);
+    Ok(Json(json!({ "ok": true, "output": output })))
 }
 
 // ---- startup ----

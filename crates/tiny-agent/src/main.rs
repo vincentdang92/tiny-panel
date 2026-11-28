@@ -56,7 +56,7 @@ async fn main() -> Result<()> {
             password_stdin,
         } => commands::reset_password(&cli.data_dir, username, password_stdin),
         Command::Doctor { container } => commands::doctor(&cli.data_dir, &container).await,
-        Command::Clean { .. } => not_yet("clean", "F8"),
+        Command::Clean { yes } => commands::clean(yes).await,
         Command::Domain { cmd } => match cmd {
             DomainCmd::Add { .. } | DomainCmd::Rm { .. } | DomainCmd::Ls => not_yet("domain", "F9"),
         },

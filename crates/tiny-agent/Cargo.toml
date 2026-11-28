@@ -1,0 +1,25 @@
+[package]
+name = "tiny-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "TinyPanel agent + CLI (`tiny`)"
+
+[[bin]]
+name = "tiny"
+path = "src/main.rs"
+
+[dependencies]
+tiny-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true

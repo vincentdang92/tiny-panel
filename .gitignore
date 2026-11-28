@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+/ui/node_modules
+/ui/dist
+*.db
+*.db-journal
+.env

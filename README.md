@@ -1,12 +1,13 @@
 # TinyPanel
 
-> Panel Docker siêu nhẹ cho VPS 1GB, có bác sĩ AI. **Đang phát triển — đã có Web UI (Dashboard, Container, Log realtime, Audit) + CLI + API.**
+> Panel Docker siêu nhẹ cho VPS 1GB, có bác sĩ AI. **Phiên bản v0.1.0 — cài 1 lệnh, sẵn sàng sử dụng.**
 
 - 🪶 Một file binary tĩnh ~5MB, **RAM ~5MB** khi chạy (bản release)
-- 🩺 "Tại sao app chết?" — AI chẩn đoán bằng tiếng Việt, tự che mật khẩu/token *(đang làm)*
-- 📣 Telegram báo ngay khi container chết/OOM, kèm nguyên nhân *(đang làm)*
-- 🧹 Dọn ổ đĩa 1 click, 🔒 domain + SSL tự động (Caddy) *(đang làm)*
-- 🤝 Chạy kèm aaPanel / Coolify / Dokploy (chế độ Sidecar, chỉ giám sát)
+- 🩺 **"Tại sao app chết?"** — AI chẩn đoán bằng tiếng Việt (Gemini/OpenAI/Anthropic/Ollama), tự che mật khẩu/token
+- 📣 **Telegram & Webhook** báo ngay khi container chết/OOM/restart liên tục, kèm nguyên nhân từ AI
+- 🧹 **Dọn ổ đĩa 1 click** (xem trước dung lượng, không bao giờ tự xoá volume)
+- 🔒 **Domain + SSL tự động** qua Caddy Admin API, kiểm tra DNS trước khi gắn
+- 🤝 **2 chế độ:** Standalone (tự cài Swap, Docker, Tường lửa, Caddy) hoặc Sidecar (chạy kèm aaPanel/Coolify/Dokploy)
 
 ## Cài đặt
 

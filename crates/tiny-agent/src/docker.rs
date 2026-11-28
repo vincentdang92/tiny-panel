@@ -719,6 +719,37 @@ impl DockerService {
         }
         Ok(res)
     }
+
+    /// Resolves `host_ip:host_port` (if published) or `container_ip:port` on
+    /// Docker's bridge network so Caddy can proxy to the container.
+    pub async fn resolve_upstream(&self, id: &str, port: u16) -> Result<String, DockerError> {
+        validate_ref(id)?;
+        let raw = self.client()?.inspect_container(id, None).await?;
+        let net = raw.network_settings.unwrap_or_default();
+        let tcp_key = format!("{port}/tcp");
+        if let Some(Some(bindings)) = net.ports.as_ref().and_then(|p| p.get(&tcp_key)) {
+            if let Some(b) = bindings.first() {
+                if let Some(hp) = b.host_port.as_deref().filter(|s| !s.is_empty()) {
+                    let ip = b
+                        .host_ip
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && *s != "0.0.0.0" && *s != "::")
+                        .unwrap_or("127.0.0.1");
+                    return Ok(format!("{ip}:{hp}"));
+                }
+            }
+        }
+        if let Some(networks) = net.networks {
+            for ep in networks.values() {
+                if let Some(ip) = ep.ip_address.as_deref().filter(|s| !s.is_empty()) {
+                    return Ok(format!("{ip}:{port}"));
+                }
+            }
+        }
+        Err(DockerError::Api(format!(
+            "Container '{id}' không có port {port} được mở hoặc chưa chạy trên mạng Docker"
+        )))
+    }
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use crate::ai::{self, AiConfigUpdate, AiConfigView};
 use crate::alerts::{self, AlertsConfigUpdate, AlertsConfigView};
 use crate::auth::{self, sha256_hex, RateLimiter, SESSION_COOKIE, SESSION_TTL_SECS};
+use crate::caddy;
 use crate::commands;
 use crate::docker::{
     Action, CleanOptions, CleanPreview, CleanResult, ContainerDetail, ContainerView, DockerError,
@@ -29,7 +30,9 @@ use crate::docker::{
 };
 use crate::guard;
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
-use crate::store::{now_unix, AlertRecord, AuditCheck, AuditEntry, Db, DiagnosisRecord};
+use crate::store::{
+    now_unix, AlertRecord, AuditCheck, AuditEntry, Db, DiagnosisRecord, DomainRecord,
+};
 use crate::ui;
 
 #[derive(Clone)]
@@ -41,6 +44,7 @@ pub struct AppState {
     pub allowed_hosts: Arc<Vec<String>>,
     pub data_dir: Arc<PathBuf>,
     pub secure_cookie: bool,
+    pub mode: Arc<String>,
 }
 
 pub struct ServeOptions {
@@ -48,6 +52,7 @@ pub struct ServeOptions {
     pub allow_hosts: Vec<String>,
     pub data_dir: PathBuf,
     pub secure_cookie: bool,
+    pub mode: String,
 }
 
 #[derive(Debug)]
@@ -134,6 +139,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/alerts", get(list_alerts))
         .route("/api/clean/preview", get(clean_preview))
         .route("/api/clean/run", post(clean_run))
+        .route("/api/domains", get(list_domains).post(add_domain))
+        .route(
+            "/api/domains/{domain}",
+            axum::routing::delete(delete_domain),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -376,6 +386,7 @@ async fn host_info(State(st): State<AppState>) -> Json<Value> {
         "kernel": System::kernel_version(),
         "cpu_count": st.metrics.latest().map(|s| s.cpu_count),
         "version": tiny_core::VERSION,
+        "mode": st.mode.as_str(),
     }))
 }
 
@@ -641,6 +652,81 @@ async fn clean_run(
     Ok(Json(res))
 }
 
+// ---- domains & SSL (F9) ----
+
+async fn list_domains(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let domains: Vec<DomainRecord> = st.db.list_domains()?;
+    let caddy_running = if st.mode.as_str() == "standalone" {
+        caddy::is_running(caddy::DEFAULT_ADMIN_URL).await
+    } else {
+        false
+    };
+    Ok(Json(json!({
+        "mode": st.mode.as_str(),
+        "caddy_running": caddy_running,
+        "domains": domains,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AddDomainRequest {
+    domain: String,
+    container: String,
+    port: u16,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn add_domain(
+    State(st): State<AppState>,
+    Json(body): Json<AddDomainRequest>,
+) -> Result<Json<DomainRecord>, ApiError> {
+    if st.mode.as_str() != "standalone" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Chức năng Domain/SSL chỉ khả dụng ở chế độ Standalone",
+        ));
+    }
+    let rec = caddy::add_domain(
+        caddy::DEFAULT_ADMIN_URL,
+        &st.db,
+        &st.docker,
+        &body.domain,
+        &body.container,
+        body.port,
+        body.force,
+    )
+    .await
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "domain_added",
+        Some(&rec.domain),
+        Some(&format!("{}:{}", rec.container_name, rec.container_port)),
+    );
+    Ok(Json(rec))
+}
+
+async fn delete_domain(
+    State(st): State<AppState>,
+    Path(domain): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if st.mode.as_str() != "standalone" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Chức năng Domain/SSL chỉ khả dụng ở chế độ Standalone",
+        ));
+    }
+    let deleted = caddy::remove_domain(caddy::DEFAULT_ADMIN_URL, &st.db, &st.docker, &domain)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if deleted {
+        st.db
+            .audit_best_effort(&current_actor(&st), "domain_removed", Some(&domain), None);
+    }
+    Ok(Json(json!({ "ok": deleted })))
+}
+
 // ---- startup ----
 
 pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
@@ -687,6 +773,17 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
         Ok(()) => tracing::info!("đã kết nối Docker"),
         Err(e) => tracing::warn!(error = %e, "Docker chưa sẵn sàng, các API container sẽ trả 503"),
     }
+    if opts.mode == "standalone" {
+        let db_c = db.clone();
+        let dk_c = docker.clone();
+        tokio::spawn(async move {
+            if caddy::is_running(caddy::DEFAULT_ADMIN_URL).await {
+                if let Err(e) = caddy::sync(caddy::DEFAULT_ADMIN_URL, &db_c, &dk_c).await {
+                    tracing::warn!(error = %e, "chưa đồng bộ được route Caddy lúc khởi động");
+                }
+            }
+        });
+    }
     alerts::spawn_watchers(db.clone(), docker.clone(), store.clone());
 
     let state = AppState {
@@ -697,6 +794,7 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
         allowed_hosts: Arc::new(allowed_hosts(bind, opts.allow_hosts)),
         data_dir: Arc::new(opts.data_dir),
         secure_cookie: opts.secure_cookie,
+        mode: Arc::new(opts.mode),
     };
 
     let listener = tokio::net::TcpListener::bind(bind)
@@ -737,6 +835,7 @@ mod tests {
             allowed_hosts: Arc::new(allowed_hosts("127.0.0.1:7878".parse().unwrap(), vec![])),
             data_dir: Arc::new(std::env::temp_dir()),
             secure_cookie: false,
+            mode: Arc::new("sidecar".to_string()),
         }
     }
 

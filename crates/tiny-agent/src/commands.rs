@@ -10,6 +10,7 @@ use tiny_core::format::{human_bytes, human_duration_vi, percent};
 
 use crate::ai;
 use crate::auth::{self, DEFAULT_ADMIN};
+use crate::caddy;
 use crate::docker::{CleanOptions, ContainerView, DockerService};
 use crate::metrics::{Sampler, Snapshot};
 use crate::store::{set_mode, Db};
@@ -301,6 +302,66 @@ pub async fn clean(yes: bool) -> Result<()> {
         res.images_deleted,
         res.caches_deleted
     );
+    Ok(())
+}
+
+pub async fn domain_add(
+    data_dir: &Path,
+    mode: &str,
+    domain: &str,
+    container: &str,
+    port: u16,
+    force: bool,
+) -> Result<()> {
+    if mode != "standalone" {
+        bail!("Chức năng Domain/SSL chỉ bật ở chế độ Standalone (chạy với --mode standalone hoặc cài lại trên VPS trắng).");
+    }
+    let db = Db::open_in_dir(data_dir)?;
+    let docker = DockerService::connect();
+    let rec = caddy::add_domain(
+        caddy::DEFAULT_ADMIN_URL,
+        &db,
+        &docker,
+        domain,
+        container,
+        port,
+        force,
+    )
+    .await?;
+    println!(
+        "✅ Đã gắn https://{} -> {}:{}",
+        rec.domain, rec.container_name, rec.container_port
+    );
+    Ok(())
+}
+
+pub async fn domain_rm(data_dir: &Path, mode: &str, domain: &str) -> Result<()> {
+    if mode != "standalone" {
+        bail!("Chức năng Domain/SSL chỉ bật ở chế độ Standalone.");
+    }
+    let db = Db::open_in_dir(data_dir)?;
+    let docker = DockerService::connect();
+    if caddy::remove_domain(caddy::DEFAULT_ADMIN_URL, &db, &docker, domain).await? {
+        println!("✅ Đã gỡ domain {domain}.");
+    } else {
+        println!("Không tìm thấy domain {domain}.");
+    }
+    Ok(())
+}
+
+pub async fn domain_ls(data_dir: &Path) -> Result<()> {
+    let db = Db::open_in_dir(data_dir)?;
+    let list = db.list_domains()?;
+    if list.is_empty() {
+        println!("Chưa có domain nào.");
+        return Ok(());
+    }
+    for d in list {
+        println!(
+            "https://{:<30} -> {}:{}",
+            d.domain, d.container_name, d.container_port
+        );
+    }
     Ok(())
 }
 

@@ -5,7 +5,9 @@
 #
 # Options (after `sh -s --`):
 #   --version vX.Y.Z   install a specific release (default: latest)
-#   --with-docker      install Docker Engine (get.docker.com) if missing
+#   --standalone       force Standalone mode (swap, Docker, UFW, Caddy)
+#   --sidecar          force Sidecar mode (observe only, keep existing proxy)
+#   --with-docker      install Docker Engine in Sidecar mode if missing
 #   --uninstall        remove service + binary (keeps data)
 #   --purge            with --uninstall: also delete /var/lib/tinypanel
 #
@@ -25,6 +27,7 @@ PW_FILE="${DATA_DIR}/initial-admin-password"
 ACTION="install"
 PURGE=0
 WITH_DOCKER=0
+MODE=""
 
 if [ -t 1 ]; then
     C_INFO='\033[1;36m'; C_WARN='\033[1;33m'; C_ERR='\033[1;31m'; C_OK='\033[1;32m'; C_END='\033[0m'
@@ -37,12 +40,14 @@ warn() { printf '%b[!]%b %s\n' "$C_WARN" "$C_END" "$*" >&2; }
 die()  { printf '%b[x]%b %s\n' "$C_ERR" "$C_END" "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,13p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
+    sed -n '2,15p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)     [ $# -ge 2 ] || die "--version cần giá trị, vd: --version v0.1.0"; VERSION="$2"; shift 2 ;;
+        --standalone)  MODE="standalone"; shift ;;
+        --sidecar)     MODE="sidecar"; shift ;;
         --with-docker) WITH_DOCKER=1; shift ;;
         --uninstall)   ACTION="uninstall"; shift ;;
         --purge)       PURGE=1; shift ;;
@@ -94,12 +99,56 @@ preflight() {
     fi
 }
 
+port_busy() {
+    has ss && ss -tln 2>/dev/null | grep -qE '(:80|:443)\s'
+}
+
 detect_env() {
     PANELS=""
     [ -d /www/server/panel ] && PANELS="${PANELS} aaPanel"
     [ -d /data/coolify ] && PANELS="${PANELS} Coolify"
     [ -d /etc/dokploy ] && PANELS="${PANELS} Dokploy"
     [ -d /captain ] && PANELS="${PANELS} CapRover"
+    has nginx && PANELS="${PANELS} Nginx"
+    has apache2 && PANELS="${PANELS} Apache"
+
+    if [ -z "$MODE" ]; then
+        if [ -n "$PANELS" ] || port_busy; then
+            MODE="sidecar"
+        else
+            MODE="standalone"
+        fi
+    fi
+
+    if [ "$MODE" = "sidecar" ]; then
+        ok "Chế độ Sidecar${PANELS:+ (phát hiện:${PANELS})} — chỉ giám sát, không đụng port 80/443"
+    else
+        ok "Chế độ Standalone (VPS trắng) — tự tối ưu Swap, Docker, Tường lửa, Caddy SSL"
+    fi
+}
+
+setup_swap() {
+    mem_kb="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    has_swap="$(swapon --show --noheadings 2>/dev/null || true)"
+    if [ "$mem_kb" -lt 2097152 ] && [ -z "$has_swap" ] && [ ! -f /swapfile ]; then
+        info "VPS RAM < 2GB, đang tạo Swap 1GB..."
+        if fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none; then
+            chmod 600 /swapfile
+            if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+                grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+                mkdir -p /etc/sysctl.d
+                echo 'vm.swappiness=10' > /etc/sysctl.d/99-tinypanel.conf
+                sysctl -q vm.swappiness=10 2>/dev/null || true
+                ok "Đã bật Swap 1GB (swappiness=10)"
+            else
+                rm -f /swapfile
+                warn "VPS không hỗ trợ tạo Swap (có thể do ảo hoá LXC/OpenVZ)"
+            fi
+        fi
+    fi
+}
+
+setup_docker() {
     if has docker || [ -S /var/run/docker.sock ]; then
         if has docker; then
             docker_ver="$(docker --version 2>/dev/null | sed 's/^Docker version //')"
@@ -107,21 +156,66 @@ detect_env() {
             docker_ver="socket /var/run/docker.sock"
         fi
         ok "Docker: ${docker_ver}"
+    elif [ "$MODE" = "standalone" ] || [ "$WITH_DOCKER" -eq 1 ]; then
+        info "Đang cài Docker Engine (get.docker.com)..."
+        tmp_docker="$(mktemp)"
+        fetch https://get.docker.com "$tmp_docker"
+        sh "$tmp_docker"
+        rm -f "$tmp_docker"
+        ok "Đã cài Docker"
     else
-        if [ "$WITH_DOCKER" -eq 1 ]; then
-            info "Đang cài Docker Engine (get.docker.com)..."
-            tmp_docker="$(mktemp)"
-            fetch https://get.docker.com "$tmp_docker"
-            sh "$tmp_docker"
-            rm -f "$tmp_docker"
-            ok "Đã cài Docker"
-        else
-            warn "Chưa có Docker. TinyPanel vẫn giám sát VPS, nhưng phần container sẽ trống."
-            warn "Cài Docker kèm TinyPanel: curl -fsSL <link> | sudo sh -s -- --with-docker"
-        fi
+        warn "Chưa có Docker. TinyPanel vẫn giám sát VPS, nhưng phần container sẽ trống."
+        warn "Cài Docker kèm TinyPanel: curl -fsSL <link> | sudo sh -s -- --with-docker"
+        return 0
     fi
-    if [ -n "$PANELS" ]; then
-        ok "Phát hiện panel có sẵn:${PANELS} → chạy chế độ Sidecar (chỉ giám sát, không đụng cấu hình)"
+
+    if [ "$MODE" = "standalone" ] && [ ! -f /etc/docker/daemon.json ] && has docker; then
+        mkdir -p /etc/docker
+        cat > /etc/docker/daemon.json <<'EOF'
+{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" },
+  "ip": "127.0.0.1"
+}
+EOF
+        has_systemd && systemctl restart docker 2>/dev/null || true
+        ok "Đã cấu hình Docker log rotation (10MB x 3) + bind 127.0.0.1"
+    fi
+}
+
+setup_firewall() {
+    if has ufw; then
+        ufw allow 22/tcp >/dev/null 2>&1 || true
+        ufw allow 80/tcp >/dev/null 2>&1 || true
+        ufw allow 443/tcp >/dev/null 2>&1 || true
+        ufw --force enable >/dev/null 2>&1 || true
+        ok "Đã cấu hình UFW: chỉ mở port 22, 80, 443"
+    fi
+}
+
+setup_caddy() {
+    if has caddy; then
+        ok "Caddy đã có sẵn"
+    elif has apt-get; then
+        info "Đang cài Caddy (reverse proxy + SSL tự động)..."
+        if apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq caddy >/dev/null 2>&1; then
+            ok "Đã cài Caddy"
+        else
+            warn "Không cài được Caddy qua apt (bạn có thể cài thủ công sau để dùng tính năng Domain/SSL)"
+            return 0
+        fi
+    elif has apk; then
+        if apk add --no-cache caddy >/dev/null 2>&1; then
+            ok "Đã cài Caddy"
+        else
+            warn "Không cài được Caddy"
+        fi
+    else
+        warn "Chưa hỗ trợ tự cài Caddy trên distro này"
+        return 0
+    fi
+    if has_systemd && has caddy; then
+        systemctl enable --now caddy >/dev/null 2>&1 || true
     fi
 }
 
@@ -141,7 +235,6 @@ install_binary() {
     tar -xzf "${TMP}/${ASSET}" -C "$TMP"
     [ -f "${TMP}/tiny" ] || die "Gói tải về không có binary 'tiny'"
     mkdir -p "$BIN_DIR"
-    # Copy then rename: atomic even while the old binary is running.
     cp "${TMP}/tiny" "${BIN_DIR}/tiny.new"
     chmod 0755 "${BIN_DIR}/tiny.new"
     mv -f "${BIN_DIR}/tiny.new" "${BIN_DIR}/tiny"
@@ -153,12 +246,13 @@ write_unit() {
 [Unit]
 Description=TinyPanel agent
 Documentation=https://github.com/${REPO}
-After=network-online.target docker.service
+After=network-online.target docker.service caddy.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 Environment=TINY_DATA_DIR=${DATA_DIR}
+Environment=TINY_MODE=${MODE}
 Environment=RUST_LOG=info
 ExecStart=${BIN_DIR}/tiny serve --bind ${BIND}
 Restart=always
@@ -180,7 +274,7 @@ start_service() {
     mkdir -p "$DATA_DIR"
     chmod 0700 "$DATA_DIR"
     if ! has_systemd; then
-        warn "Không thấy systemd. Chạy thủ công: TINY_DATA_DIR=${DATA_DIR} ${BIN_DIR}/tiny serve"
+        warn "Không thấy systemd. Chạy thủ công: TINY_DATA_DIR=${DATA_DIR} TINY_MODE=${MODE} ${BIN_DIR}/tiny serve"
         return 1
     fi
     write_unit
@@ -190,7 +284,7 @@ start_service() {
     i=0
     while [ "$i" -lt 20 ]; do
         if probe "http://${BIND}/api/health"; then
-            ok "Service ${SERVICE} đang chạy (${BIND})"
+            ok "Service ${SERVICE} đang chạy (${BIND}, chế độ ${MODE})"
             return 0
         fi
         sleep 1
@@ -218,10 +312,11 @@ print_summary() {
     echo "  Dùng ngay:"
     echo "    sudo tiny status                 # tình trạng VPS + container"
     echo "    sudo tiny logs <container> -f    # xem log realtime"
+    echo "    sudo tiny doctor <container>     # chẩn đoán lỗi bằng AI"
+    echo "    sudo tiny clean                  # dọn ổ đĩa Docker"
     echo
-    echo "  Panel web đang phát triển (bản alpha có API + CLI)."
-    echo "  Truy cập API từ máy bạn qua SSH tunnel:"
-    echo "    ssh -L 7878:${BIND} root@<IP-VPS>   →  http://localhost:7878/api/health"
+    echo "  Mở Web UI từ máy bạn qua SSH tunnel:"
+    echo "    ssh -L 7878:${BIND} root@<IP-VPS>   →  http://localhost:7878"
     echo
     echo "  Gỡ cài đặt:"
     echo "    curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | sudo sh -s -- --uninstall"
@@ -255,9 +350,16 @@ main() {
     preflight
     info "Cài TinyPanel cho ${TARGET}"
     detect_env
+    if [ "$MODE" = "standalone" ]; then
+        setup_swap
+        setup_docker
+        setup_firewall
+        setup_caddy
+    else
+        setup_docker
+    fi
     install_binary
     if start_service; then
-        # First run writes the initial password right after startup.
         i=0
         while [ ! -f "$PW_FILE" ] && [ "$i" -lt 3 ] && [ ! -s "${DATA_DIR}/tinypanel.db" ]; do
             sleep 1

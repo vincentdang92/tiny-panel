@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "tiny-agent"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "tiny-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "regex",
  "serde",

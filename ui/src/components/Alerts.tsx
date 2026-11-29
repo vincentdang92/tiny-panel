@@ -2,8 +2,12 @@ import { useEffect, useState } from "preact/hooks";
 import { Bell, Send } from "lucide-preact";
 import { api, ApiErr, type AlertRecord, type AlertsConfigView } from "../api";
 import { formatTime } from "../format";
+import { useT } from "../i18n";
+import { useUi } from "./UiKit";
 
 export function Alerts() {
+  const { lang, t } = useT();
+  const ui = useUi();
   const [cfg, setCfg] = useState<AlertsConfigView | null>(null);
   const [tgEnabled, setTgEnabled] = useState(false);
   const [botToken, setBotToken] = useState("");
@@ -16,7 +20,6 @@ export function Alerts() {
   const [history, setHistory] = useState<AlertRecord[]>([]);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const load = () => {
     api<AlertsConfigView>("/api/settings/alerts")
@@ -37,7 +40,6 @@ export function Alerts() {
   async function save(e: Event) {
     e.preventDefault();
     setSaving(true);
-    setMsg(null);
     try {
       const updated = await api<AlertsConfigView>("/api/settings/alerts", {
         method: "PUT",
@@ -56,9 +58,9 @@ export function Alerts() {
       setBotToken("");
       setWebhookUrl("");
       setClearWebhook(false);
-      setMsg({ kind: "ok", text: "Đã lưu cấu hình cảnh báo." });
+      ui.toast("ok", lang === "en" ? "Alert settings saved." : "Đã lưu cấu hình cảnh báo.");
     } catch (err) {
-      setMsg({ kind: "err", text: err instanceof ApiErr ? err.message : "Lưu thất bại" });
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
     } finally {
       setSaving(false);
     }
@@ -66,13 +68,12 @@ export function Alerts() {
 
   async function testSend() {
     setTesting(true);
-    setMsg(null);
     try {
       await api("/api/settings/alerts/test", { method: "POST" });
-      setMsg({ kind: "ok", text: "Đã gửi tin nhắn thử! Kiểm tra Telegram/Webhook của bạn." });
+      ui.toast("ok", lang === "en" ? "Test alert sent!" : "Đã gửi tin nhắn thử!");
       api<AlertRecord[]>("/api/alerts").then(setHistory).catch(() => {});
     } catch (err) {
-      setMsg({ kind: "err", text: err instanceof ApiErr ? err.message : "Gửi thử thất bại" });
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
     } finally {
       setTesting(false);
     }
@@ -83,18 +84,16 @@ export function Alerts() {
       <div class="space-y-4">
         <div>
           <h2 class="text-base font-semibold text-zinc-100 flex items-center gap-2">
-            <Bell size={16} class="text-emerald-400" /> Cảnh báo Telegram &amp; Webhook
+            <Bell size={16} class="text-emerald-400" /> {t.alertsTitle}
           </h2>
-          <p class="text-xs text-zinc-400 mt-1">
-            Tự động báo khi container chết/OOM (kèm phân tích AI), restart liên tục, hoặc RAM/ổ đĩa quá tải.
-          </p>
+          <p class="text-xs text-zinc-400 mt-1">{t.alertsDesc}</p>
         </div>
 
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/30 p-3.5 text-xs text-zinc-400 space-y-1">
-          <div class="font-medium text-zinc-200">Cách lấy Bot Token &amp; Chat ID trong 1 phút:</div>
-          <div>1. Nhắn <code class="text-zinc-200">@BotFather</code> trên Telegram → gửi <code class="text-zinc-200">/newbot</code> → nhận <strong>Bot Token</strong>.</div>
-          <div>2. Nhắn 1 tin bất kỳ cho bot vừa tạo.</div>
-          <div>3. Nhắn <code class="text-zinc-200">@userinfobot</code> để lấy <strong>Chat ID</strong> (số nguyên, vd <code class="text-zinc-200">123456789</code>).</div>
+          <div class="font-medium text-zinc-200">{t.tgGuideTitle}</div>
+          <div>{t.tgStep1}</div>
+          <div>{t.tgStep2}</div>
+          <div>{t.tgStep3}</div>
         </div>
 
         <form onSubmit={save} class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-4">
@@ -105,7 +104,7 @@ export function Alerts() {
               onChange={(e) => setTgEnabled((e.target as HTMLInputElement).checked)}
               class="accent-emerald-500 h-4 w-4"
             />
-            Bật cảnh báo qua Telegram
+            {t.tgEnable}
           </label>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -120,7 +119,7 @@ export function Alerts() {
                 type="password"
                 value={botToken}
                 onInput={(e) => setBotToken((e.target as HTMLInputElement).value)}
-                placeholder={cfg?.has_bot_token ? "Để trống để giữ token cũ" : "123456:ABC-DEF…"}
+                placeholder={cfg?.has_bot_token ? t.tgKeepToken : "123456:ABC-DEF…"}
                 class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 font-mono focus:border-emerald-500 focus:outline-none"
               />
             </div>
@@ -130,7 +129,7 @@ export function Alerts() {
                 type="text"
                 value={chatId}
                 onInput={(e) => setChatId((e.target as HTMLInputElement).value)}
-                placeholder="123456789 hoặc -100..."
+                placeholder="123456789"
                 class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 font-mono focus:border-emerald-500 focus:outline-none"
               />
             </div>
@@ -139,7 +138,7 @@ export function Alerts() {
           <div>
             <div class="flex items-center justify-between mb-1">
               <label class="text-xs text-zinc-400">
-                Webhook tuỳ ý — Discord / Slack{" "}
+                {t.webhookLabel}{" "}
                 {cfg?.has_webhook && !clearWebhook && (
                   <span class="text-emerald-400 font-mono">({cfg.webhook_preview})</span>
                 )}
@@ -150,7 +149,7 @@ export function Alerts() {
                   onClick={() => setClearWebhook((v) => !v)}
                   class="text-[11px] text-rose-400 hover:underline cursor-pointer"
                 >
-                  {clearWebhook ? "Giữ lại" : "Xoá webhook"}
+                  {clearWebhook ? t.keepWebhook : t.clearWebhook}
                 </button>
               )}
             </div>
@@ -158,14 +157,14 @@ export function Alerts() {
               type="url"
               value={webhookUrl}
               onInput={(e) => setWebhookUrl((e.target as HTMLInputElement).value)}
-              placeholder={cfg?.has_webhook ? "Để trống để giữ URL cũ" : "https://discord.com/api/webhooks/…"}
+              placeholder={cfg?.has_webhook ? t.tgKeepToken : "https://discord.com/api/webhooks/…"}
               class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 font-mono focus:border-emerald-500 focus:outline-none"
             />
           </div>
 
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="block text-xs text-zinc-400 mb-1">Ngưỡng RAM (% &gt; 5 phút)</label>
+              <label class="block text-xs text-zinc-400 mb-1">{t.ramThresh}</label>
               <input
                 type="number"
                 min={0}
@@ -176,7 +175,7 @@ export function Alerts() {
               />
             </div>
             <div>
-              <label class="block text-xs text-zinc-400 mb-1">Ngưỡng Ổ đĩa (%)</label>
+              <label class="block text-xs text-zinc-400 mb-1">{t.diskThresh}</label>
               <input
                 type="number"
                 min={0}
@@ -195,20 +194,8 @@ export function Alerts() {
               onChange={(e) => setAiOnCrash((e.target as HTMLInputElement).checked)}
               class="accent-emerald-500"
             />
-            Tự chạy Bác sĩ AI khi container chết/OOM và gửi kèm nguyên nhân (nếu đã cấu hình AI)
+            {t.aiOnCrash}
           </label>
-
-          {msg && (
-            <div
-              class={`rounded-lg border px-3 py-2 text-xs ${
-                msg.kind === "ok"
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                  : "border-rose-500/30 bg-rose-500/10 text-rose-300"
-              }`}
-            >
-              {msg.text}
-            </div>
-          )}
 
           <div class="flex flex-wrap gap-2 pt-1">
             <button
@@ -216,7 +203,7 @@ export function Alerts() {
               disabled={saving}
               class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
             >
-              {saving ? "Đang lưu…" : "Lưu cấu hình"}
+              {saving ? t.saving : t.saveConfig}
             </button>
             <button
               type="button"
@@ -225,17 +212,17 @@ export function Alerts() {
               class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-700 hover:bg-zinc-800 disabled:opacity-50 text-xs text-zinc-200 cursor-pointer"
             >
               <Send size={13} class="text-emerald-400" />
-              {testing ? "Đang gửi…" : "Gửi thử"}
+              {testing ? t.sending : t.testSend}
             </button>
           </div>
         </form>
       </div>
 
       <div class="space-y-3">
-        <h3 class="text-sm font-semibold text-zinc-200">Lịch sử cảnh báo gần đây</h3>
+        <h3 class="text-sm font-semibold text-zinc-200">{t.alertsHistoryTitle}</h3>
         {history.length === 0 ? (
           <div class="rounded-xl border border-zinc-800 bg-zinc-900/30 p-6 text-center text-xs text-zinc-500">
-            Chưa có cảnh báo nào. Chống spam: tối đa 1 tin / 10 phút cho cùng sự cố.
+            {t.noAlertsYet}
           </div>
         ) : (
           <div class="space-y-2.5 max-h-[70vh] overflow-auto">
@@ -247,9 +234,9 @@ export function Alerts() {
                   </span>
                   <span class="flex items-center gap-2">
                     <span class={a.sent ? "text-emerald-400" : "text-zinc-500"}>
-                      {a.sent ? "Đã gửi" : "Chưa gửi"}
+                      {a.sent ? t.alertSent : t.alertNotSent}
                     </span>
-                    <span>{formatTime(a.ts)}</span>
+                    <span>{formatTime(a.ts, lang)}</span>
                   </span>
                 </div>
                 <pre class="whitespace-pre-wrap text-xs text-zinc-300 font-sans leading-relaxed">

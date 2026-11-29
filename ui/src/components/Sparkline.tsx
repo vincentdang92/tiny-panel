@@ -1,3 +1,5 @@
+import { useT } from "../i18n";
+
 interface Props {
   values: number[];
   max?: number;
@@ -6,13 +8,14 @@ interface Props {
 }
 
 export function Sparkline({ values, max = 100, color = "#10b981", height = 36 }: Props) {
+  const { t } = useT();
   if (values.length < 2) {
     return (
       <div
         style={{ height: `${height}px` }}
         class="flex items-center text-[11px] text-zinc-600"
       >
-        Đang thu thập dữ liệu…
+        {t.collectingShort}
       </div>
     );
   }

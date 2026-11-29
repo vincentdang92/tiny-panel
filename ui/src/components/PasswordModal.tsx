@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import { X } from "lucide-preact";
 import { api, ApiErr } from "../api";
+import { useT } from "../i18n";
 
 interface Props {
   onClose: () => void;
@@ -8,6 +9,7 @@ interface Props {
 }
 
 export function PasswordModal({ onClose, onChanged }: Props) {
+  const { t } = useT();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -18,7 +20,7 @@ export function PasswordModal({ onClose, onChanged }: Props) {
     e.preventDefault();
     setError(null);
     if (newPassword !== confirmPassword) {
-      setError("Mật khẩu xác nhận không khớp.");
+      setError(t.pwMismatch);
       return;
     }
     setSaving(true);
@@ -32,24 +34,24 @@ export function PasswordModal({ onClose, onChanged }: Props) {
       });
       onChanged();
     } catch (err) {
-      setError(err instanceof ApiErr ? err.message : "Đổi mật khẩu thất bại");
+      setError(err instanceof ApiErr ? err.message : t.pwFailed);
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4">
       <div class="w-full max-w-sm rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl">
         <div class="flex items-center justify-between mb-4">
-          <h3 class="text-sm font-semibold text-zinc-100">Đổi mật khẩu admin</h3>
+          <h3 class="text-sm font-semibold text-zinc-100">{t.pwTitle}</h3>
           <button onClick={onClose} class="text-zinc-400 hover:text-zinc-200 cursor-pointer">
             <X size={16} />
           </button>
         </div>
         <form onSubmit={submit} class="space-y-3">
           <div>
-            <label class="block text-xs text-zinc-400 mb-1">Mật khẩu hiện tại</label>
+            <label class="block text-xs text-zinc-400 mb-1">{t.pwCurrent}</label>
             <input
               type="password"
               required
@@ -59,7 +61,7 @@ export function PasswordModal({ onClose, onChanged }: Props) {
             />
           </div>
           <div>
-            <label class="block text-xs text-zinc-400 mb-1">Mật khẩu mới (tối thiểu 10 ký tự)</label>
+            <label class="block text-xs text-zinc-400 mb-1">{t.pwNew}</label>
             <input
               type="password"
               required
@@ -70,7 +72,7 @@ export function PasswordModal({ onClose, onChanged }: Props) {
             />
           </div>
           <div>
-            <label class="block text-xs text-zinc-400 mb-1">Nhập lại mật khẩu mới</label>
+            <label class="block text-xs text-zinc-400 mb-1">{t.pwConfirm}</label>
             <input
               type="password"
               required
@@ -90,14 +92,14 @@ export function PasswordModal({ onClose, onChanged }: Props) {
               onClick={onClose}
               class="px-3 py-1.5 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
             >
-              Huỷ
+              {t.cancel}
             </button>
             <button
               type="submit"
               disabled={saving}
               class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
             >
-              {saving ? "Đang lưu…" : "Lưu & đăng nhập lại"}
+              {saving ? t.saving : t.pwSave}
             </button>
           </div>
         </form>

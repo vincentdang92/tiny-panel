@@ -1,6 +1,7 @@
 import { Cpu, HardDrive, MemoryStick, Network } from "lucide-preact";
 import type { ContainerView, HistoryPoint, Snapshot } from "../api";
 import { formatBps, formatBytes, percent, stateBadge } from "../format";
+import { useT } from "../i18n";
 import { Sparkline } from "./Sparkline";
 
 interface Props {
@@ -22,10 +23,11 @@ function MeterBar({ value, warn = 85 }: { value: number; warn?: number }) {
 }
 
 export function Dashboard({ metrics, history, containers, dockerError, onSelectContainer }: Props) {
+  const { t } = useT();
   if (!metrics) {
     return (
       <div class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-8 text-center text-sm text-zinc-400">
-        Đang thu thập số liệu hệ thống…
+        {t.collectingMetrics}
       </div>
     );
   }
@@ -44,13 +46,11 @@ export function Dashboard({ metrics, history, containers, dockerError, onSelectC
 
   return (
     <div class="space-y-6">
-      {/* 4 Metric Cards */}
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* CPU */}
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
           <div class="flex items-center justify-between text-xs text-zinc-400">
             <span class="flex items-center gap-1.5 font-medium"><Cpu size={14} class="text-emerald-400" /> CPU</span>
-            <span>{metrics.cpu_count} nhân</span>
+            <span>{metrics.cpu_count} {t.cores}</span>
           </div>
           <div class="flex items-baseline justify-between">
             <span class="text-2xl font-semibold tabular-nums">{metrics.cpu_percent.toFixed(1)}%</span>
@@ -62,7 +62,6 @@ export function Dashboard({ metrics, history, containers, dockerError, onSelectC
           <Sparkline values={cpuHist} max={100} color="#10b981" />
         </div>
 
-        {/* RAM */}
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
           <div class="flex items-center justify-between text-xs text-zinc-400">
             <span class="flex items-center gap-1.5 font-medium"><MemoryStick size={14} class="text-sky-400" /> RAM</span>
@@ -78,16 +77,15 @@ export function Dashboard({ metrics, history, containers, dockerError, onSelectC
               Swap:{" "}
               {metrics.swap_total > 0
                 ? `${formatBytes(metrics.swap_used)} / ${formatBytes(metrics.swap_total)}`
-                : "không có"}
+                : t.noSwap}
             </span>
           </div>
           <Sparkline values={memHist} max={100} color="#38bdf8" height={24} />
         </div>
 
-        {/* Disk */}
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
           <div class="flex items-center justify-between text-xs text-zinc-400">
-            <span class="flex items-center gap-1.5 font-medium"><HardDrive size={14} class="text-amber-400" /> Ổ đĩa {rootDisk?.mount ?? "/"}</span>
+            <span class="flex items-center gap-1.5 font-medium"><HardDrive size={14} class="text-amber-400" /> {t.diskTitle} {rootDisk?.mount ?? "/"}</span>
             <span>{diskPct.toFixed(0)}%</span>
           </div>
           {rootDisk ? (
@@ -100,27 +98,26 @@ export function Dashboard({ metrics, history, containers, dockerError, onSelectC
               </div>
               <MeterBar value={diskPct} warn={80} />
               <div class="text-[11px] text-zinc-500">
-                Còn trống {formatBytes(rootDisk.available)} ({rootDisk.fs})
+                {t.diskFree} {formatBytes(rootDisk.available)} ({rootDisk.fs})
               </div>
             </>
           ) : (
-            <div class="text-xs text-zinc-500">Không có thông tin ổ đĩa</div>
+            <div class="text-xs text-zinc-500">{t.noDiskInfo}</div>
           )}
         </div>
 
-        {/* Network */}
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
           <div class="flex items-center justify-between text-xs text-zinc-400">
-            <span class="flex items-center gap-1.5 font-medium"><Network size={14} class="text-violet-400" /> Mạng</span>
-            <span>realtime</span>
+            <span class="flex items-center gap-1.5 font-medium"><Network size={14} class="text-violet-400" /> {t.network}</span>
+            <span>{t.live.toLowerCase()}</span>
           </div>
           <div class="grid grid-cols-2 gap-2 pt-0.5">
             <div>
-              <div class="text-[11px] text-zinc-500">Nhận (RX)</div>
+              <div class="text-[11px] text-zinc-500">{t.netRx}</div>
               <div class="text-base font-semibold tabular-nums text-emerald-400">{formatBps(metrics.net_rx_bps)}</div>
             </div>
             <div>
-              <div class="text-[11px] text-zinc-500">Gửi (TX)</div>
+              <div class="text-[11px] text-zinc-500">{t.netTx}</div>
               <div class="text-base font-semibold tabular-nums text-sky-400">{formatBps(metrics.net_tx_bps)}</div>
             </div>
           </div>
@@ -128,13 +125,12 @@ export function Dashboard({ metrics, history, containers, dockerError, onSelectC
         </div>
       </div>
 
-      {/* Disks + Top Containers */}
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div class="lg:col-span-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
           <div class="flex items-center justify-between mb-3">
-            <h2 class="text-sm font-semibold text-zinc-200">Container tốn RAM nhiều nhất</h2>
+            <h2 class="text-sm font-semibold text-zinc-200">{t.topMemTitle}</h2>
             <span class="text-xs text-zinc-500">
-              {containers.filter((c) => c.state === "running").length} đang chạy / {containers.length} tổng
+              {containers.filter((c) => c.state === "running").length} {t.runningCount} / {containers.length} {t.totalCount}
             </span>
           </div>
           {dockerError ? (
@@ -142,11 +138,11 @@ export function Dashboard({ metrics, history, containers, dockerError, onSelectC
               {dockerError}
             </div>
           ) : topMem.length === 0 ? (
-            <p class="text-xs text-zinc-500 py-4">Không có container nào đang chạy.</p>
+            <p class="text-xs text-zinc-500 py-4">{t.noRunningContainers}</p>
           ) : (
             <div class="divide-y divide-zinc-800/70">
               {topMem.map((c) => {
-                const badge = stateBadge(c.state);
+                const badge = stateBadge(c.state, t);
                 return (
                   <button
                     key={c.id}
@@ -176,7 +172,7 @@ export function Dashboard({ metrics, history, containers, dockerError, onSelectC
         </div>
 
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
-          <h2 class="text-sm font-semibold text-zinc-200 mb-3">Phân vùng ổ đĩa</h2>
+          <h2 class="text-sm font-semibold text-zinc-200 mb-3">{t.partitionsTitle}</h2>
           <div class="space-y-3">
             {metrics.disks.map((d) => (
               <div key={d.mount} class="space-y-1.5">

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
 import { FileCode2, Layers, Rocket, Terminal, X } from "lucide-preact";
 import { api, ApiErr, type AppTemplate, type StackInfo } from "../api";
+import { useT } from "../i18n";
+import { useUi } from "./UiKit";
 
 interface Props {
   initialStack?: StackInfo | null;
@@ -9,6 +11,8 @@ interface Props {
 }
 
 export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
+  const { t } = useT();
+  const ui = useUi();
   const [tab, setTab] = useState<"templates" | "run" | "compose">(
     initialStack ? "compose" : "templates"
   );
@@ -24,10 +28,10 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
     api<AppTemplate[]>("/api/templates").then(setTemplates).catch(() => {});
   }, []);
 
-  function pickTemplate(t: AppTemplate) {
-    setName(t.id);
-    setComposeYml(t.compose_yml);
-    setEnvText(t.env_text);
+  function pickTemplate(tpl: AppTemplate) {
+    setName(tpl.id);
+    setComposeYml(tpl.compose_yml);
+    setEnvText(tpl.env_text);
     setErr(null);
     setTab("compose");
   }
@@ -43,7 +47,7 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
       setComposeYml(res.compose_yml);
       setTab("compose");
     } catch (e) {
-      setErr(e instanceof ApiErr ? e.message : "Không chuyển được lệnh docker run");
+      setErr(e instanceof ApiErr ? e.message : "Error");
     }
   }
 
@@ -60,21 +64,22 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
           env_text: envText,
         }),
       });
+      ui.toast("ok", `${t.deploySuccess} (${name.trim()})`);
       onDeployed();
       onClose();
     } catch (e) {
-      setErr(e instanceof ApiErr ? e.message : "Deploy thất bại");
+      setErr(e instanceof ApiErr ? e.message : "Error");
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4">
       <div class="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl">
         <div class="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800">
           <div class="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-            <Rocket size={16} class="text-emerald-400" /> Deploy App (Docker Compose)
+            <Rocket size={16} class="text-emerald-400" /> {t.deployTitle}
           </div>
           <button onClick={onClose} class="text-zinc-400 hover:text-zinc-200 cursor-pointer">
             <X size={16} />
@@ -84,9 +89,9 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
         <div class="flex gap-2 px-5 pt-3 border-b border-zinc-800">
           {(
             [
-              ["templates", "Template 1 click", Layers],
-              ["run", "Dán docker run", Terminal],
-              ["compose", "docker-compose.yml", FileCode2],
+              ["templates", t.tabTemplates, Layers],
+              ["run", t.tabRun, Terminal],
+              ["compose", t.tabCompose, FileCode2],
             ] as const
           ).map(([k, label, Icon]) => (
             <button
@@ -112,19 +117,19 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
 
           {tab === "templates" && (
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {templates.map((t) => (
+              {templates.map((tpl) => (
                 <button
-                  key={t.id}
-                  onClick={() => pickTemplate(t)}
+                  key={tpl.id}
+                  onClick={() => pickTemplate(tpl)}
                   class="rounded-xl border border-zinc-800 bg-zinc-950/60 hover:border-emerald-500/50 hover:bg-zinc-900 p-4 text-left transition cursor-pointer space-y-1.5"
                 >
                   <div class="flex items-center justify-between gap-2">
-                    <span class="text-sm font-semibold text-zinc-100">{t.name}</span>
+                    <span class="text-sm font-semibold text-zinc-100">{tpl.name}</span>
                     <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                      ~{t.ram_hint}
+                      ~{tpl.ram_hint}
                     </span>
                   </div>
-                  <p class="text-xs text-zinc-400 leading-relaxed">{t.description}</p>
+                  <p class="text-xs text-zinc-400 leading-relaxed">{tpl.description}</p>
                 </button>
               ))}
             </div>
@@ -132,9 +137,7 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
 
           {tab === "run" && (
             <div class="space-y-3">
-              <p class="text-xs text-zinc-400">
-                Dán lệnh <code class="text-zinc-200">docker run ...</code> (hỗ trợ nhiều dòng có dấu <code class="text-zinc-200">\</code>), TinyPanel sẽ chuyển thành Compose để bạn chỉnh sửa và deploy.
-              </p>
+              <p class="text-xs text-zinc-400">{t.runHint}</p>
               <textarea
                 rows={7}
                 value={runCmd}
@@ -148,7 +151,7 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
                 onClick={convertRun}
                 class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-medium text-white cursor-pointer"
               >
-                Chuyển sang Compose →
+                {t.convertBtn}
               </button>
             </div>
           )}
@@ -156,13 +159,13 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
           {tab === "compose" && (
             <form onSubmit={deploy} class="space-y-3">
               <div>
-                <label class="block text-xs text-zinc-400 mb-1">Tên stack (chữ thường, số, - hoặc _)</label>
+                <label class="block text-xs text-zinc-400 mb-1">{t.stackNameLabel}</label>
                 <input
                   type="text"
                   required
                   value={name}
                   onInput={(e) => setName((e.target as HTMLInputElement).value)}
-                  placeholder="vd: web-test, n8n, blog"
+                  placeholder="web-test, n8n, blog"
                   class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-sm font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
                 />
               </div>
@@ -177,7 +180,7 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
                 />
               </div>
               <div>
-                <label class="block text-xs text-zinc-400 mb-1">.env (tuỳ chọn)</label>
+                <label class="block text-xs text-zinc-400 mb-1">{t.envOptional}</label>
                 <textarea
                   rows={3}
                   value={envText}
@@ -192,7 +195,7 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
                   onClick={onClose}
                   class="px-3 py-2 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
                 >
-                  Huỷ
+                  {t.cancel}
                 </button>
                 <button
                   type="submit"
@@ -200,7 +203,7 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
                   class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
                 >
                   <Rocket size={14} />
-                  {busy ? "Đang pull & khởi chạy…" : "Deploy ngay"}
+                  {busy ? t.deploying : t.deployNow}
                 </button>
               </div>
             </form>

@@ -24,7 +24,9 @@ import {
   type StackInfo,
 } from "../api";
 import { formatBytes, formatTime, stateBadge } from "../format";
+import { useT } from "../i18n";
 import { DeployModal } from "./DeployModal";
+import { useUi } from "./UiKit";
 
 interface Props {
   containers: ContainerView[];
@@ -43,10 +45,11 @@ export function Containers({
   onRefresh,
   onOpenAiSettings,
 }: Props) {
+  const { t } = useT();
+  const ui = useUi();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "running" | "stopped">("all");
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
   const [showDeploy, setShowDeploy] = useState(false);
   const [editStack, setEditStack] = useState<StackInfo | null>(null);
   const [stacks, setStacks] = useState<StackInfo[]>([]);
@@ -71,18 +74,42 @@ export function Containers({
   }, [containers, query, filter]);
 
   async function runAction(c: ContainerView, action: "start" | "stop" | "restart") {
-    const verb = action === "start" ? "Khởi động" : action === "stop" ? "Dừng" : "Khởi động lại";
-    if (action !== "start" && !confirm(`${verb} container "${c.name}"?`)) return;
+    if (action !== "start") {
+      const ok = await ui.confirm({
+        title: `${action === "stop" ? t.confirmStopTitle : t.confirmRestartTitle} (${c.name})`,
+        description: action === "stop" ? t.confirmStopDesc : t.confirmRestartDesc,
+        confirmLabel: action === "stop" ? t.actStop : t.actRestart,
+        danger: action === "stop",
+      });
+      if (!ok) return;
+    }
     setBusyId(c.id);
-    setToast(null);
     try {
       await api(`/api/containers/${encodeURIComponent(c.id)}/actions/${action}`, { method: "POST" });
-      setToast({ kind: "ok", msg: `Đã ${verb.toLowerCase()} "${c.name}".` });
+      ui.toast("ok", `${c.name}: ${action} OK`);
       onRefresh();
     } catch (err) {
-      setToast({ kind: "err", msg: err instanceof ApiErr ? err.message : "Thao tác thất bại" });
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function removeStack(s: StackInfo) {
+    const ok = await ui.confirm({
+      title: `${t.confirmRemoveStackTitle} (${s.name})`,
+      description: t.confirmRemoveStackDesc,
+      confirmLabel: t.remove,
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api(`/api/stacks/${encodeURIComponent(s.name)}`, { method: "DELETE" });
+      ui.toast("ok", `${t.stackRemoved} (${s.name})`);
+      loadStacks();
+      onRefresh();
+    } catch (e) {
+      ui.toast("err", e instanceof ApiErr ? e.message : "Error");
     }
   }
 
@@ -104,7 +131,7 @@ export function Containers({
           <Search size={15} class="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
           <input
             type="text"
-            placeholder="Tìm theo tên, image hoặc compose project…"
+            placeholder={t.searchContainers}
             value={query}
             onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
             class="w-full rounded-lg border border-zinc-800 bg-zinc-900/70 pl-9 pr-3 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
@@ -113,9 +140,9 @@ export function Containers({
         <div class="flex items-center gap-2">
           {(
             [
-              ["all", "Tất cả"],
-              ["running", "Đang chạy"],
-              ["stopped", "Đã dừng"],
+              ["all", t.filterAll],
+              ["running", t.filterRunning],
+              ["stopped", t.filterStopped],
             ] as const
           ).map(([k, label]) => (
             <button
@@ -132,7 +159,7 @@ export function Containers({
           ))}
           <button
             onClick={onRefresh}
-            title="Làm mới"
+            title={t.refresh}
             class="p-1.5 rounded-lg border border-zinc-800 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/60 transition cursor-pointer"
           >
             <RefreshCw size={15} />
@@ -144,22 +171,10 @@ export function Containers({
             }}
             class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white cursor-pointer"
           >
-            <Plus size={14} /> Deploy App
+            <Plus size={14} /> {t.deployApp}
           </button>
         </div>
       </div>
-
-      {toast && (
-        <div
-          class={`rounded-lg border px-3 py-2 text-xs ${
-            toast.kind === "ok"
-              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-              : "border-rose-500/30 bg-rose-500/10 text-rose-300"
-          }`}
-        >
-          {toast.msg}
-        </div>
-      )}
 
       {dockerError ? (
         <div class="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-300">
@@ -167,23 +182,23 @@ export function Containers({
         </div>
       ) : filtered.length === 0 ? (
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-8 text-center text-sm text-zinc-500">
-          Không có container nào khớp bộ lọc.
+          {t.noContainersMatch}
         </div>
       ) : (
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/40 overflow-x-auto">
           <table class="w-full text-left text-sm">
             <thead class="border-b border-zinc-800 text-xs text-zinc-400 bg-zinc-900/60">
               <tr>
-                <th class="py-2.5 px-4 font-medium">Container</th>
-                <th class="py-2.5 px-3 font-medium">Trạng thái</th>
-                <th class="py-2.5 px-3 font-medium text-right">RAM</th>
-                <th class="py-2.5 px-3 font-medium hidden md:table-cell">Port</th>
-                <th class="py-2.5 px-4 font-medium text-right">Thao tác</th>
+                <th class="py-2.5 px-4 font-medium">{t.colContainer}</th>
+                <th class="py-2.5 px-3 font-medium">{t.colStatus}</th>
+                <th class="py-2.5 px-3 font-medium text-right">{t.colRam}</th>
+                <th class="py-2.5 px-3 font-medium hidden md:table-cell">{t.colPort}</th>
+                <th class="py-2.5 px-4 font-medium text-right">{t.colActions}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-zinc-800/70">
               {filtered.map((c) => {
-                const badge = stateBadge(c.state);
+                const badge = stateBadge(c.state, t);
                 const busy = busyId === c.id;
                 return (
                   <tr key={c.id} class="hover:bg-zinc-900/70 transition">
@@ -230,7 +245,7 @@ export function Containers({
                           <button
                             disabled={busy}
                             onClick={() => runAction(c, "start")}
-                            title="Khởi động"
+                            title={t.actStart}
                             class="p-1.5 rounded-lg text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-40 cursor-pointer"
                           >
                             <Play size={14} />
@@ -239,7 +254,7 @@ export function Containers({
                           <button
                             disabled={busy}
                             onClick={() => runAction(c, "stop")}
-                            title="Dừng"
+                            title={t.actStop}
                             class="p-1.5 rounded-lg text-rose-400 hover:bg-rose-500/15 disabled:opacity-40 cursor-pointer"
                           >
                             <Square size={14} />
@@ -248,14 +263,14 @@ export function Containers({
                         <button
                           disabled={busy}
                           onClick={() => runAction(c, "restart")}
-                          title="Khởi động lại"
+                          title={t.actRestart}
                           class="p-1.5 rounded-lg text-zinc-300 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
                         >
                           <RotateCw size={14} />
                         </button>
                         <button
                           onClick={() => onSelect(c.id)}
-                          title="Xem log & chi tiết"
+                          title={t.actLogs}
                           class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer"
                         >
                           <Terminal size={14} />
@@ -272,7 +287,7 @@ export function Containers({
 
       {stacks.length > 0 && (
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/30 p-4 space-y-2.5">
-          <h3 class="text-xs font-semibold text-zinc-300">Stacks đã deploy từ TinyPanel</h3>
+          <h3 class="text-xs font-semibold text-zinc-300">{t.stacksTitle}</h3>
           <div class="flex flex-wrap gap-2">
             {stacks.map((s) => (
               <div
@@ -287,18 +302,13 @@ export function Containers({
                   }}
                   class="text-emerald-400 hover:underline cursor-pointer"
                 >
-                  Sửa
+                  {t.edit}
                 </button>
                 <button
-                  onClick={async () => {
-                    if (!confirm(`Gỡ stack "${s.name}"? (Volume dữ liệu vẫn được giữ lại)`)) return;
-                    await api(`/api/stacks/${encodeURIComponent(s.name)}`, { method: "DELETE" });
-                    loadStacks();
-                    onRefresh();
-                  }}
+                  onClick={() => removeStack(s)}
                   class="text-rose-400 hover:underline cursor-pointer"
                 >
-                  Gỡ
+                  {t.remove}
                 </button>
               </div>
             ))}
@@ -331,6 +341,8 @@ function ContainerDetailView({
   onRefresh: () => void;
   onOpenAiSettings: () => void;
 }) {
+  const { lang, t } = useT();
+  const ui = useUi();
   const [detail, setDetail] = useState<ContainerDetail | null>(null);
   const [tab, setTab] = useState<"logs" | "info" | "doctor">("logs");
   const [lines, setLines] = useState<LogLine[]>([]);
@@ -348,7 +360,7 @@ function ContainerDetailView({
         if (active) setDetail(d);
       })
       .catch((e) => {
-        if (active) setErr(e instanceof ApiErr ? e.message : "Không tải được thông tin container");
+        if (active) setErr(e instanceof ApiErr ? e.message : "Error");
       });
     return () => {
       active = false;
@@ -372,7 +384,7 @@ function ContainerDetailView({
           return next.length > 2000 ? next.slice(-2000) : next;
         });
       } catch {
-        // ignore malformed frame
+        // ignore
       }
     };
     ws.onclose = () => setWsState("closed");
@@ -407,13 +419,18 @@ function ContainerDetailView({
   }
 
   async function act(action: "start" | "stop" | "restart") {
-    await api(`/api/containers/${encodeURIComponent(id)}/actions/${action}`, { method: "POST" });
-    const d = await api<ContainerDetail>(`/api/containers/${encodeURIComponent(id)}`);
-    setDetail(d);
-    onRefresh();
+    try {
+      await api(`/api/containers/${encodeURIComponent(id)}/actions/${action}`, { method: "POST" });
+      const d = await api<ContainerDetail>(`/api/containers/${encodeURIComponent(id)}`);
+      setDetail(d);
+      ui.toast("ok", `${d.name}: ${action} OK`);
+      onRefresh();
+    } catch (e) {
+      ui.toast("err", e instanceof ApiErr ? e.message : "Error");
+    }
   }
 
-  const badge = stateBadge(detail?.state ?? "");
+  const badge = stateBadge(detail?.state ?? "", t);
 
   return (
     <div class="space-y-4">
@@ -423,7 +440,7 @@ function ContainerDetailView({
             onClick={onBack}
             class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-800 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
           >
-            <ArrowLeft size={14} /> Quay lại
+            <ArrowLeft size={14} /> {t.back}
           </button>
           <div>
             <div class="flex items-center gap-2">
@@ -446,28 +463,28 @@ function ContainerDetailView({
             onClick={() => setTab("doctor")}
             class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-xs font-medium text-emerald-300 cursor-pointer"
           >
-            <Stethoscope size={14} /> Tại sao app chết?
+            <Stethoscope size={14} /> {t.askDoctor}
           </button>
           {detail?.state !== "running" ? (
             <button
               onClick={() => act("start")}
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white cursor-pointer"
             >
-              <Play size={13} /> Chạy
+              <Play size={13} /> {t.actStart}
             </button>
           ) : (
             <button
               onClick={() => act("stop")}
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-xs font-medium text-white cursor-pointer"
             >
-              <Square size={13} /> Dừng
+              <Square size={13} /> {t.actStop}
             </button>
           )}
           <button
             onClick={() => act("restart")}
             class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-200 cursor-pointer"
           >
-            <RotateCw size={13} /> Restart
+            <RotateCw size={13} /> {t.actRestart}
           </button>
         </div>
       </div>
@@ -481,9 +498,9 @@ function ContainerDetailView({
       <div class="flex gap-2 border-b border-zinc-800">
         {(
           [
-            ["logs", "Log realtime"],
-            ["doctor", "🩺 Bác sĩ AI"],
-            ["info", `Thông số & Biến môi trường (${detail?.env.length ?? 0})`],
+            ["logs", t.tabLogs],
+            ["doctor", t.tabDoctor],
+            ["info", `${t.tabInfo} (${detail?.env.length ?? 0})`],
           ] as const
         ).map(([k, label]) => (
           <button
@@ -506,7 +523,7 @@ function ContainerDetailView({
             <div class="flex items-center gap-2">
               <input
                 type="text"
-                placeholder="Lọc nội dung log…"
+                placeholder={t.filterLogsPlaceholder}
                 value={logSearch}
                 onInput={(e) => setLogSearch((e.target as HTMLInputElement).value)}
                 class="rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
@@ -516,9 +533,9 @@ function ContainerDetailView({
                 onChange={(e) => setStreamFilter((e.target as HTMLSelectElement).value as "all" | "stderr" | "stdout")}
                 class="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 focus:outline-none"
               >
-                <option value="all">Tất cả stream</option>
-                <option value="stderr">Chỉ stderr</option>
-                <option value="stdout">Chỉ stdout</option>
+                <option value="all">{t.allStreams}</option>
+                <option value="stderr">{t.onlyStderr}</option>
+                <option value="stdout">{t.onlyStdout}</option>
               </select>
             </div>
             <div class="flex items-center gap-2 text-xs">
@@ -532,7 +549,7 @@ function ContainerDetailView({
                         : "bg-zinc-600"
                   }`}
                 />
-                {wsState === "live" ? "Live" : wsState === "connecting" ? "Đang nối…" : "Đã đóng"}
+                {wsState === "live" ? t.live : wsState === "connecting" ? t.connecting : t.closed}
               </span>
               <label class="inline-flex items-center gap-1.5 text-zinc-300 cursor-pointer">
                 <input
@@ -541,18 +558,18 @@ function ContainerDetailView({
                   onChange={(e) => setFollow((e.target as HTMLInputElement).checked)}
                   class="accent-emerald-500"
                 />
-                Theo dõi
+                {t.follow}
               </label>
               <button
                 onClick={() => setLines([])}
-                title="Xoá màn hình"
+                title={t.clearScreen}
                 class="p-1.5 rounded border border-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
                 <Trash2 size={13} />
               </button>
               <button
                 onClick={downloadLogs}
-                title="Tải file log"
+                title={t.downloadLogs}
                 class="p-1.5 rounded border border-zinc-800 text-zinc-400 hover:text-zinc-100 cursor-pointer"
               >
                 <Download size={13} />
@@ -565,7 +582,7 @@ function ContainerDetailView({
             class="h-[58vh] overflow-auto rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-5"
           >
             {visibleLines.length === 0 ? (
-              <div class="text-zinc-600">Chưa có dòng log nào…</div>
+              <div class="text-zinc-600">{t.noLogsYet}</div>
             ) : (
               visibleLines.map((l, idx) => (
                 <div
@@ -581,22 +598,22 @@ function ContainerDetailView({
           </div>
         </div>
       ) : tab === "doctor" ? (
-        <DoctorPanel id={id} onOpenAiSettings={onOpenAiSettings} />
+        <DoctorPanel id={id} lang={lang} onOpenAiSettings={onOpenAiSettings} />
       ) : (
         detail && (
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 space-y-2 text-xs">
-              <h3 class="text-sm font-semibold text-zinc-200 mb-2">Chi tiết</h3>
+              <h3 class="text-sm font-semibold text-zinc-200 mb-2">{t.detailTitle}</h3>
               {(
                 [
                   ["ID", detail.id.slice(0, 12)],
-                  ["Exit code", detail.exit_code != null ? String(detail.exit_code) : "—"],
-                  ["Số lần restart", String(detail.restart_count)],
-                  ["Chính sách restart", detail.restart_policy ?? "—"],
-                  ["Giới hạn RAM", detail.mem_limit ? formatBytes(detail.mem_limit) : "Không giới hạn"],
-                  ["Health", detail.health ?? "—"],
-                  ["Network", detail.networks.join(", ") || "—"],
-                  ["Port", detail.ports.join(", ") || "—"],
+                  ["Exit code", detail.exit_code != null ? String(detail.exit_code) : t.none],
+                  ["Restart count", String(detail.restart_count)],
+                  ["Restart policy", detail.restart_policy ?? t.none],
+                  ["RAM limit", detail.mem_limit ? formatBytes(detail.mem_limit) : t.noMemLimit],
+                  ["Health", detail.health ?? t.none],
+                  ["Network", detail.networks.join(", ") || t.none],
+                  ["Port", detail.ports.join(", ") || t.none],
                 ] as const
               ).map(([k, v]) => (
                 <div key={k} class="flex justify-between py-1.5 border-b border-zinc-800/60 last:border-0 gap-4">
@@ -607,10 +624,10 @@ function ContainerDetailView({
             </div>
 
             <div class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
-              <h3 class="text-sm font-semibold text-zinc-200 mb-2">Biến môi trường (đã che bí mật)</h3>
+              <h3 class="text-sm font-semibold text-zinc-200 mb-2">{t.envTitle}</h3>
               <div class="max-h-96 overflow-auto divide-y divide-zinc-800/60 font-mono text-xs">
                 {detail.env.length === 0 ? (
-                  <p class="text-zinc-500">Không có biến môi trường.</p>
+                  <p class="text-zinc-500">{t.noEnv}</p>
                 ) : (
                   detail.env.map((e) => (
                     <div key={e.key} class="py-1.5 flex justify-between gap-3">
@@ -636,11 +653,14 @@ function ContainerDetailView({
 
 function DoctorPanel({
   id,
+  lang,
   onOpenAiSettings,
 }: {
   id: string;
+  lang: "vi" | "en";
   onOpenAiSettings: () => void;
 }) {
+  const { t } = useT();
   const [preview, setPreview] = useState<DiagnosePreview | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const [history, setHistory] = useState<DiagnosisRecord[]>([]);
@@ -653,7 +673,7 @@ function DoctorPanel({
         setPreview(p);
         if (!p.consent_given) setShowPreview(true);
       })
-      .catch((e) => setErr(e instanceof ApiErr ? e.message : "Không lấy được ngữ cảnh"));
+      .catch((e) => setErr(e instanceof ApiErr ? e.message : "Error"));
     api<DiagnosisRecord[]>(`/api/containers/${encodeURIComponent(id)}/diagnoses`)
       .then(setHistory)
       .catch(() => {});
@@ -669,7 +689,7 @@ function DoctorPanel({
       setHistory((prev) => [rec, ...prev]);
       setShowPreview(false);
     } catch (e) {
-      setErr(e instanceof ApiErr ? e.message : "Chẩn đoán thất bại");
+      setErr(e instanceof ApiErr ? e.message : "Error");
     } finally {
       setRunning(false);
     }
@@ -679,17 +699,15 @@ function DoctorPanel({
     <div class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div>
-          <h3 class="text-sm font-semibold text-zinc-100">Chẩn đoán lỗi bằng AI</h3>
-          <p class="text-xs text-zinc-400 mt-0.5">
-            Tự gom exit code, biến môi trường (đã che bí mật) và log đầu/cuối đã lọc trùng.
-          </p>
+          <h3 class="text-sm font-semibold text-zinc-100">{t.doctorTitle}</h3>
+          <p class="text-xs text-zinc-400 mt-0.5">{t.doctorDesc}</p>
         </div>
         <div class="flex items-center gap-2">
           <button
             onClick={() => setShowPreview((v) => !v)}
             class="px-3 py-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300 cursor-pointer"
           >
-            {showPreview ? "Ẩn dữ liệu sẽ gửi" : "Xem dữ liệu sẽ gửi"}
+            {showPreview ? t.hidePayload : t.showPayload}
           </button>
           <button
             disabled={running}
@@ -697,7 +715,7 @@ function DoctorPanel({
             class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
           >
             <Stethoscope size={14} />
-            {running ? "Đang phân tích…" : "Gửi AI phân tích"}
+            {running ? t.analyzing : t.runDoctor}
           </button>
         </div>
       </div>
@@ -705,12 +723,12 @@ function DoctorPanel({
       {err && (
         <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-300 flex flex-wrap items-center justify-between gap-2">
           <span>{err}</span>
-          {err.includes("Cài đặt AI") && (
+          {(err.includes("Cài đặt AI") || err.includes("AI")) && (
             <button
               onClick={onOpenAiSettings}
               class="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-100 cursor-pointer"
             >
-              Mở Cài đặt AI
+              {t.openAiSettings}
             </button>
           )}
         </div>
@@ -718,9 +736,7 @@ function DoctorPanel({
 
       {showPreview && preview && (
         <div class="rounded-xl border border-amber-500/30 bg-zinc-950 p-3 space-y-2">
-          <div class="text-xs text-amber-300">
-            Dữ liệu chính xác sẽ được gửi tới nhà cung cấp AI (mật khẩu/token đã được che):
-          </div>
+          <div class="text-xs text-amber-300">{t.payloadNotice}</div>
           <pre class="max-h-64 overflow-auto text-[11px] leading-5 text-zinc-300 font-mono whitespace-pre-wrap break-all">
             {preview.formatted}
           </pre>
@@ -729,7 +745,7 @@ function DoctorPanel({
 
       {history.length === 0 ? (
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/30 p-6 text-center text-xs text-zinc-500">
-          Chưa có kết quả chẩn đoán nào cho container này. Bấm "Gửi AI phân tích" ở trên.
+          {t.noDiagnosesYet}
         </div>
       ) : (
         <div class="space-y-3">
@@ -740,7 +756,7 @@ function DoctorPanel({
                   {rec.provider} · {rec.model}
                 </span>
                 <span>
-                  {formatTime(rec.ts)}
+                  {formatTime(rec.ts, lang)}
                   {rec.exit_code != null ? ` · exit ${rec.exit_code}` : ""}
                   {rec.oom_killed ? " · OOMKilled" : ""}
                 </span>

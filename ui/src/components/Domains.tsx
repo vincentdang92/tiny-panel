@@ -1,14 +1,15 @@
 import { useEffect, useState } from "preact/hooks";
-import { ExternalLink, Globe, Plus, ShieldCheck, Trash2 } from "lucide-preact";
+import { CheckCircle2, ExternalLink, Globe, Plus, ShieldCheck, Trash2, Zap } from "lucide-preact";
 import { api, ApiErr, type ContainerView, type DomainRecord, type DomainsResponse } from "../api";
 import { useT } from "../i18n";
 import { useUi } from "./UiKit";
 
 interface Props {
   containers: ContainerView[];
+  onModeChanged?: () => void;
 }
 
-export function Domains({ containers }: Props) {
+export function Domains({ containers, onModeChanged }: Props) {
   const { lang, t } = useT();
   const ui = useUi();
   const [data, setData] = useState<DomainsResponse | null>(null);
@@ -17,6 +18,7 @@ export function Domains({ containers }: Props) {
   const [port, setPort] = useState("80");
   const [force, setForce] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [switchingMode, setSwitchingMode] = useState(false);
 
   const load = () => {
     api<DomainsResponse>("/api/domains")
@@ -73,14 +75,60 @@ export function Domains({ containers }: Props) {
     }
   }
 
+  async function switchMode(next: "standalone" | "sidecar") {
+    if (next === "sidecar") {
+      const ok = await ui.confirm({
+        title: t.confirmSidecarTitle,
+        description: t.confirmSidecarDesc,
+        confirmLabel: t.switchToSidecarBtn,
+      });
+      if (!ok) return;
+    }
+    setSwitchingMode(true);
+    try {
+      await api("/api/settings/mode", {
+        method: "PUT",
+        body: JSON.stringify({ mode: next }),
+      });
+      ui.toast("ok", next === "standalone" ? t.switchedStandaloneOk : t.switchedSidecarOk);
+      load();
+      onModeChanged?.();
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setSwitchingMode(false);
+    }
+  }
+
   if (data && data.mode !== "standalone") {
     return (
-      <div class="max-w-xl rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 space-y-2">
-        <h2 class="text-base font-semibold text-zinc-100 flex items-center gap-2">
-          <Globe size={16} class="text-zinc-400" /> {t.domainsSidecarTitle}
-        </h2>
-        <p class="text-xs text-zinc-400 leading-relaxed">{t.domainsSidecarDesc}</p>
-        <p class="text-xs text-zinc-500">{t.domainsSidecarHint}</p>
+      <div class="max-w-xl tp-card p-6 space-y-4">
+        <div class="space-y-2">
+          <h2 class="text-base font-semibold text-zinc-100 flex items-center gap-2">
+            <Globe size={16} class="text-zinc-400" /> {t.domainsSidecarTitle}
+          </h2>
+          <p class="text-xs text-zinc-400 leading-relaxed">{t.domainsSidecarDesc}</p>
+          <p class="text-xs text-zinc-500">{t.domainsSidecarHint}</p>
+        </div>
+
+        {data.caddy_running && (
+          <div class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 flex items-start gap-2.5 text-xs text-emerald-200">
+            <CheckCircle2 size={15} class="text-emerald-400 shrink-0 mt-0.5" />
+            <span>{t.caddyDetectedReady}</span>
+          </div>
+        )}
+
+        <div>
+          <button
+            type="button"
+            disabled={switchingMode}
+            onClick={() => switchMode("standalone")}
+            class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+          >
+            <Zap size={14} />
+            {switchingMode ? t.switchingMode : t.enableStandaloneBtn}
+          </button>
+        </div>
       </div>
     );
   }
@@ -95,20 +143,30 @@ export function Domains({ containers }: Props) {
           <p class="text-xs text-zinc-400 mt-1">{t.domainsDesc}</p>
         </div>
         {data && (
-          <span
-            class={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full border ${
-              data.caddy_running
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                : "border-rose-500/30 bg-rose-500/10 text-rose-300"
-            }`}
-          >
-            <ShieldCheck size={13} />
-            {data.caddy_running ? t.caddyRunning : t.caddyStopped}
-          </span>
+          <div class="flex items-center gap-2">
+            <span
+              class={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full border ${
+                data.caddy_running
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+              }`}
+            >
+              <ShieldCheck size={13} />
+              {data.caddy_running ? t.caddyRunning : t.caddyStopped}
+            </span>
+            <button
+              type="button"
+              disabled={switchingMode}
+              onClick={() => switchMode("sidecar")}
+              class="px-2.5 py-1 rounded-lg border border-zinc-800 text-[11px] text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-50"
+            >
+              {t.switchToSidecarBtn}
+            </button>
+          </div>
         )}
       </div>
 
-      <form onSubmit={add} class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
+      <form onSubmit={add} class="tp-card p-4 space-y-3">
         <div class="grid grid-cols-1 sm:grid-cols-12 gap-3">
           <div class="sm:col-span-5">
             <label class="block text-xs text-zinc-400 mb-1">{t.domainName}</label>
@@ -170,7 +228,7 @@ export function Domains({ containers }: Props) {
         </div>
       </form>
 
-      <div class="rounded-xl border border-zinc-800 bg-zinc-900/40 overflow-hidden">
+      <div class="tp-card overflow-hidden">
         {!data || data.domains.length === 0 ? (
           <div class="p-6 text-center text-xs text-zinc-500">{t.noDomains}</div>
         ) : (

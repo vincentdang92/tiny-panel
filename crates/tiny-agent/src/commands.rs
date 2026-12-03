@@ -305,6 +305,16 @@ pub async fn clean(yes: bool) -> Result<()> {
     Ok(())
 }
 
+pub const MODE_SETTING_KEY: &str = "panel_mode";
+
+pub fn effective_mode(db: &Db, cli_mode: &str) -> String {
+    match db.get_setting(MODE_SETTING_KEY).ok().flatten().as_deref() {
+        Some("standalone") => "standalone".to_string(),
+        Some("sidecar") => "sidecar".to_string(),
+        _ => cli_mode.to_string(),
+    }
+}
+
 pub async fn domain_add(
     data_dir: &Path,
     mode: &str,
@@ -313,10 +323,10 @@ pub async fn domain_add(
     port: u16,
     force: bool,
 ) -> Result<()> {
-    if mode != "standalone" {
-        bail!("Chức năng Domain/SSL chỉ bật ở chế độ Standalone (chạy với --mode standalone hoặc cài lại trên VPS trắng).");
-    }
     let db = Db::open_in_dir(data_dir)?;
+    if effective_mode(&db, mode) != "standalone" {
+        bail!("Chức năng Domain/SSL chỉ bật ở chế độ Standalone (bật trên Web UI hoặc chạy với --mode standalone).");
+    }
     let docker = DockerService::connect();
     let rec = caddy::add_domain(
         caddy::DEFAULT_ADMIN_URL,
@@ -336,10 +346,10 @@ pub async fn domain_add(
 }
 
 pub async fn domain_rm(data_dir: &Path, mode: &str, domain: &str) -> Result<()> {
-    if mode != "standalone" {
+    let db = Db::open_in_dir(data_dir)?;
+    if effective_mode(&db, mode) != "standalone" {
         bail!("Chức năng Domain/SSL chỉ bật ở chế độ Standalone.");
     }
-    let db = Db::open_in_dir(data_dir)?;
     let docker = DockerService::connect();
     if caddy::remove_domain(caddy::DEFAULT_ADMIN_URL, &db, &docker, domain).await? {
         println!("✅ Đã gỡ domain {domain}.");

@@ -543,7 +543,15 @@ export function App() {
                     onOpenAiSettings={() => selectTab("settings")}
                   />
                 )}
-                {tab === "domains" && <Domains containers={containers} />}
+                {tab === "domains" && (
+                  <Domains
+                    containers={containers}
+                    onModeChanged={() => {
+                      api<HostInfo>("/api/host").then(setHost).catch(() => {});
+                      refreshSideData();
+                    }}
+                  />
+                )}
                 {tab === "alerts" && <Alerts />}
                 {tab === "clean" && <Clean />}
                 {tab === "audit" && <Audit />}

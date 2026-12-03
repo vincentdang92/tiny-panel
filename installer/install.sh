@@ -28,6 +28,7 @@ ACTION="install"
 PURGE=0
 WITH_DOCKER=0
 MODE=""
+EXPLICIT_MODE=0
 
 if [ -t 1 ]; then
     C_INFO='\033[1;36m'; C_WARN='\033[1;33m'; C_ERR='\033[1;31m'; C_OK='\033[1;32m'; C_END='\033[0m'
@@ -46,8 +47,8 @@ usage() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)     [ $# -ge 2 ] || die "--version cần giá trị, vd: --version v0.1.0"; VERSION="$2"; shift 2 ;;
-        --standalone)  MODE="standalone"; shift ;;
-        --sidecar)     MODE="sidecar"; shift ;;
+        --standalone)  MODE="standalone"; EXPLICIT_MODE=1; shift ;;
+        --sidecar)     MODE="sidecar"; EXPLICIT_MODE=1; shift ;;
         --with-docker) WITH_DOCKER=1; shift ;;
         --uninstall)   ACTION="uninstall"; shift ;;
         --purge)       PURGE=1; shift ;;
@@ -103,6 +104,10 @@ port_busy() {
     has ss && ss -tln 2>/dev/null | grep -qE '(:80|:443)\s'
 }
 
+caddy_admin_up() {
+    has caddy && probe "http://127.0.0.1:2019/config/"
+}
+
 detect_env() {
     PANELS=""
     [ -d /www/server/panel ] && PANELS="${PANELS} aaPanel"
@@ -113,7 +118,17 @@ detect_env() {
     has apache2 && PANELS="${PANELS} Apache"
 
     if [ -z "$MODE" ]; then
-        if [ -n "$PANELS" ] || port_busy; then
+        if grep -q '^# TINY_EXPLICIT_MODE=sidecar$' "$UNIT_FILE" 2>/dev/null; then
+            MODE="sidecar"
+        elif grep -q '^Environment=TINY_MODE=standalone$' "$UNIT_FILE" 2>/dev/null; then
+            MODE="standalone"
+        fi
+    fi
+
+    if [ -z "$MODE" ]; then
+        if [ -n "$PANELS" ]; then
+            MODE="sidecar"
+        elif port_busy && ! caddy_admin_up; then
             MODE="sidecar"
         else
             MODE="standalone"
@@ -242,8 +257,13 @@ install_binary() {
 }
 
 write_unit() {
+    MODE_MARKER=""
+    if [ "$EXPLICIT_MODE" -eq 1 ]; then
+        MODE_MARKER="# TINY_EXPLICIT_MODE=${MODE}"
+    fi
     cat > "$UNIT_FILE" <<EOF
-[Unit]
+${MODE_MARKER:+${MODE_MARKER}
+}[Unit]
 Description=TinyPanel agent
 Documentation=https://github.com/${REPO}
 After=network-online.target docker.service caddy.service

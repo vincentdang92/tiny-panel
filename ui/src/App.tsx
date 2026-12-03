@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   Activity,
+  Archive,
   Bell,
   Box,
   FileClock,
@@ -44,10 +45,11 @@ import { Audit } from "./components/Audit";
 import { AiSettings } from "./components/AiSettings";
 import { Alerts } from "./components/Alerts";
 import { Clean } from "./components/Clean";
+import { Backups } from "./components/Backups";
 import { PasswordModal } from "./components/PasswordModal";
 import { ConfirmDialog, ToastStack, UiContext, type ConfirmOptions, type ToastItem } from "./components/UiKit";
 
-type Tab = "dashboard" | "apps" | "containers" | "domains" | "alerts" | "clean" | "audit" | "settings";
+type Tab = "dashboard" | "apps" | "containers" | "domains" | "backups" | "alerts" | "clean" | "audit" | "settings";
 
 const SIDEBAR_KEY = "tiny_sidebar_collapsed";
 
@@ -230,6 +232,7 @@ export function App() {
           Icon: Globe,
           badge: domains.length > 0 ? String(domains.length) : null,
         },
+        { id: "backups", label: t.navBackups, Icon: Archive, badge: null },
         { id: "clean", label: t.navClean, Icon: Trash2, badge: null },
       ],
     },
@@ -552,6 +555,7 @@ export function App() {
                     }}
                   />
                 )}
+                {tab === "backups" && <Backups />}
                 {tab === "alerts" && <Alerts />}
                 {tab === "clean" && <Clean />}
                 {tab === "audit" && <Audit />}

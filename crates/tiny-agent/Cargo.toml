@@ -25,6 +25,7 @@ bollard.workspace = true
 futures-util.workspace = true
 rusqlite.workspace = true
 argon2.workspace = true
+bcrypt = "0.17"
 sha2.workspace = true
 getrandom.workspace = true
 rust-embed = "8.14.0"

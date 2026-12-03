@@ -86,6 +86,10 @@ CREATE TABLE domains (
     created_at     INTEGER NOT NULL
 );
 "#,
+    r#"
+ALTER TABLE domains ADD COLUMN basic_auth_user TEXT;
+ALTER TABLE domains ADD COLUMN basic_auth_hash TEXT;
+"#,
 ];
 
 pub fn now_unix() -> i64 {
@@ -151,6 +155,16 @@ pub struct DomainRecord {
     pub container_name: String,
     pub container_port: u16,
     pub created_at: i64,
+    pub basic_auth_user: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DomainStored {
+    pub domain: String,
+    pub container_name: String,
+    pub container_port: u16,
+    pub basic_auth_user: Option<String>,
+    pub basic_auth_hash: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -345,7 +359,7 @@ impl Db {
     pub fn list_domains(&self) -> Result<Vec<DomainRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT domain, container_name, container_port, created_at
+            "SELECT domain, container_name, container_port, created_at, basic_auth_user
              FROM domains ORDER BY domain ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -355,9 +369,42 @@ impl Db {
                 container_name: r.get(1)?,
                 container_port: p.clamp(1, 65535) as u16,
                 created_at: r.get(3)?,
+                basic_auth_user: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_domains_full(&self) -> Result<Vec<DomainStored>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT domain, container_name, container_port, basic_auth_user, basic_auth_hash
+             FROM domains ORDER BY domain ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let p: i64 = r.get(2)?;
+            Ok(DomainStored {
+                domain: r.get(0)?,
+                container_name: r.get(1)?,
+                container_port: p.clamp(1, 65535) as u16,
+                basic_auth_user: r.get(3)?,
+                basic_auth_hash: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn set_domain_basic_auth(
+        &self,
+        domain: &str,
+        user: Option<&str>,
+        hash: Option<&str>,
+    ) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE domains SET basic_auth_user = ?2, basic_auth_hash = ?3 WHERE domain = ?1",
+            params![domain, user, hash],
+        )?;
+        Ok(n > 0)
     }
 
     // ---- admin ----

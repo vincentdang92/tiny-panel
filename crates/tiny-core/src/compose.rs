@@ -209,9 +209,16 @@ pub fn docker_run_to_compose(input: &str) -> Result<ConvertedRun, String> {
     if !ports.is_empty() {
         let _ = writeln!(yml, "    ports:");
         for p in &ports {
-            let _ = writeln!(yml, "      - {}", yaml_str(p));
+            let safe_p = bind_port_localhost(p);
+            let _ = writeln!(yml, "      - {}", yaml_str(&safe_p));
         }
     }
+    if memory.is_none() {
+        let _ = writeln!(yml, "    mem_limit: 256m");
+    }
+    let _ = writeln!(yml, "    pids_limit: 200");
+    let _ = writeln!(yml, "    cap_drop:\n      - NET_RAW");
+    let _ = writeln!(yml, "    security_opt:\n      - no-new-privileges:true");
     if !envs.is_empty() {
         let _ = writeln!(yml, "    environment:");
         for e in &envs {
@@ -239,6 +246,391 @@ pub fn docker_run_to_compose(input: &str) -> Result<ConvertedRun, String> {
     })
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SecurityReport {
+    pub blockers: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn strip_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn line_indent(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+fn is_public_port_mapping(spec: &str) -> bool {
+    let s = strip_quotes(spec);
+    if s.is_empty()
+        || s.starts_with("127.0.0.1:")
+        || s.starts_with("[::1]:")
+        || s.starts_with("::1:")
+    {
+        return false;
+    }
+    let port_part = s.split('/').next().unwrap_or(s);
+    if port_part.starts_with("0.0.0.0:")
+        || port_part.starts_with("[::]:")
+        || port_part.starts_with(":::")
+    {
+        return true;
+    }
+    let parts: Vec<&str> = port_part.split(':').collect();
+    parts.len() == 2
+        && parts[0].chars().all(|c| c.is_ascii_digit() || c == '-')
+        && !parts[0].is_empty()
+}
+
+fn bind_port_localhost(spec: &str) -> String {
+    let s = strip_quotes(spec);
+    if !is_public_port_mapping(s) {
+        return s.to_string();
+    }
+    if let Some(rest) = s
+        .strip_prefix("0.0.0.0:")
+        .or_else(|| s.strip_prefix("[::]:"))
+        .or_else(|| s.strip_prefix(":::"))
+    {
+        format!("127.0.0.1:{rest}")
+    } else {
+        format!("127.0.0.1:{s}")
+    }
+}
+
+fn extract_volume_source(raw: &str) -> Option<String> {
+    let s = strip_quotes(raw.trim_start_matches('-').trim());
+    if s.is_empty() {
+        return None;
+    }
+    // Short syntax: src:dst[:opts]
+    if s.starts_with('/')
+        || s.starts_with('~')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s == "."
+    {
+        let src = s.split(':').next().unwrap_or(s).trim();
+        return Some(src.to_string());
+    }
+    None
+}
+
+fn is_sensitive_host_path(src: &str) -> bool {
+    let p = src.trim().trim_end_matches('/');
+    if p.is_empty() {
+        return true;
+    }
+    if p.contains("..") {
+        return true;
+    }
+    if !(p.starts_with('/') || p.starts_with('~')) {
+        return false;
+    }
+    if p == "/" {
+        return true;
+    }
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "/etc",
+        "/root",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/dev",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/var/lib/docker",
+        "/var/lib/tinypanel",
+        "/home",
+        "~/.ssh",
+    ];
+    BLOCKED_PREFIXES
+        .iter()
+        .any(|pre| p == *pre || p.starts_with(&format!("{pre}/")))
+}
+
+/// Inspects a `compose.yml` string for container-escape risks and missing resource/network guards.
+pub fn inspect_compose_security(compose_yml: &str) -> SecurityReport {
+    let mut report = SecurityReport::default();
+    let mut section: Option<(&'static str, usize)> = None;
+    let mut has_mem_limit = false;
+    let mut has_pids_limit = false;
+    let mut has_no_new_privs = false;
+    let mut has_public_port = false;
+
+    for raw_line in compose_yml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line_indent(raw_line);
+        if let Some((_, sec_indent)) = section {
+            if indent <= sec_indent && !trimmed.starts_with('-') {
+                section = None;
+            }
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("privileged:")
+            && strip_quotes(trimmed["privileged:".len()..].trim()).eq_ignore_ascii_case("true")
+        {
+            report
+                .blockers
+                .push("Cấm `privileged: true` (cho phép chiếm toàn quyền máy chủ).".into());
+        }
+        for key in ["network_mode:", "pid:", "ipc:", "userns_mode:"] {
+            if lower.starts_with(key) {
+                let val = strip_quotes(trimmed[key.len()..].trim()).to_ascii_lowercase();
+                if val == "host" {
+                    report
+                        .blockers
+                        .push(format!("Cấm `{key} host` (phá vỡ cô lập với máy chủ)."));
+                }
+            }
+        }
+
+        if lower.starts_with("mem_limit:") {
+            has_mem_limit = true;
+        }
+        if lower.starts_with("pids_limit:") {
+            has_pids_limit = true;
+        }
+        if lower.contains("no-new-privileges:true") || lower.contains("no-new-privileges=true") {
+            has_no_new_privs = true;
+        }
+
+        if lower == "ports:" || lower.starts_with("ports:") {
+            section = Some(("ports", indent));
+            continue;
+        }
+        if lower == "volumes:" || lower.starts_with("volumes:") {
+            section = Some(("volumes", indent));
+            continue;
+        }
+        if lower == "cap_add:" || lower.starts_with("cap_add:") {
+            section = Some(("cap_add", indent));
+            if lower.contains("sys_admin")
+                || lower.contains("sys_module")
+                || lower.contains("sys_ptrace")
+                || lower.contains("dac_read_search")
+                || lower.contains("net_admin")
+                || lower.contains("all")
+            {
+                report
+                    .blockers
+                    .push("Cấm cap_add nguy hiểm (SYS_ADMIN / NET_ADMIN / ALL...).".into());
+            }
+            continue;
+        }
+
+        if let Some((sec, _)) = section {
+            match sec {
+                "ports" if trimmed.starts_with('-') => {
+                    let val = trimmed.trim_start_matches('-').trim();
+                    if is_public_port_mapping(val) {
+                        has_public_port = true;
+                    }
+                }
+                "volumes" => {
+                    let candidate = if trimmed.starts_with('-') {
+                        extract_volume_source(trimmed)
+                    } else if lower.starts_with("source:") {
+                        Some(strip_quotes(trimmed["source:".len()..].trim()).to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(src) = candidate {
+                        if is_sensitive_host_path(&src) {
+                            report.blockers.push(format!(
+                                "Cấm mount thư mục hệ thống nhạy cảm '{src}' vào container."
+                            ));
+                        }
+                    }
+                }
+                "cap_add" if trimmed.starts_with('-') => {
+                    let cap =
+                        strip_quotes(trimmed.trim_start_matches('-').trim()).to_ascii_uppercase();
+                    if matches!(
+                        cap.as_str(),
+                        "SYS_ADMIN"
+                            | "SYS_MODULE"
+                            | "SYS_PTRACE"
+                            | "DAC_READ_SEARCH"
+                            | "NET_ADMIN"
+                            | "ALL"
+                    ) {
+                        report
+                            .blockers
+                            .push(format!("Cấm quyền Linux nguy hiểm `cap_add: {cap}`."));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if has_public_port {
+        report.warnings.push(
+            "Có port bind ra mọi IP (0.0.0.0), Docker có thể vượt qua tường lửa UFW — nên đổi sang 127.0.0.1."
+                .into(),
+        );
+    }
+    if !has_mem_limit {
+        report
+            .warnings
+            .push("Thiếu giới hạn RAM (`mem_limit`), 1 app lỗi có thể làm treo cả VPS 1GB.".into());
+    }
+    if !has_pids_limit {
+        report
+            .warnings
+            .push("Thiếu `pids_limit` chống fork-bomb / đẻ tiến trình mất kiểm soát.".into());
+    }
+    if !has_no_new_privs {
+        report.warnings.push(
+            "Thiếu `security_opt: [no-new-privileges:true]` chống leo thang quyền trong container."
+                .into(),
+        );
+    }
+
+    report.blockers.sort();
+    report.blockers.dedup();
+    report
+}
+
+/// Hardens a `compose.yml` by binding public ports to `127.0.0.1` and injecting
+/// `mem_limit`, `pids_limit`, and `no-new-privileges:true` on services that lack them.
+pub fn harden_compose(compose_yml: &str) -> String {
+    let lines: Vec<&str> = compose_yml.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
+    let mut in_services = false;
+    let mut in_ports = false;
+    let mut ports_indent = 0usize;
+
+    // Collect per-service metadata so we know what each service block already defines.
+    let mut svc_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut top_services = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line_indent(line);
+        if indent == 0 {
+            if let Some(s) = cur_start.take() {
+                svc_ranges.push((s, idx));
+            }
+            top_services = t == "services:";
+            continue;
+        }
+        if top_services && indent == 2 && t.ends_with(':') && !t.starts_with('-') {
+            if let Some(s) = cur_start.take() {
+                svc_ranges.push((s, idx));
+            }
+            cur_start = Some(idx);
+        }
+    }
+    if let Some(s) = cur_start {
+        svc_ranges.push((s, lines.len()));
+    }
+
+    let svc_flags = |line_idx: usize| -> Option<(bool, bool, bool)> {
+        for &(s, e) in &svc_ranges {
+            if line_idx >= s && line_idx < e {
+                let slice = &lines[s..e];
+                let has_mem = slice
+                    .iter()
+                    .any(|l| l.trim().to_ascii_lowercase().starts_with("mem_limit:"));
+                let has_pids = slice
+                    .iter()
+                    .any(|l| l.trim().to_ascii_lowercase().starts_with("pids_limit:"));
+                let has_nnp = slice.iter().any(|l| {
+                    let tl = l.trim().to_ascii_lowercase();
+                    tl.contains("no-new-privileges:true") || tl.contains("no-new-privileges=true")
+                });
+                return Some((has_mem, has_pids, has_nnp));
+            }
+        }
+        None
+    };
+
+    let mut injected_svc: Vec<usize> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let indent = line_indent(line);
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            in_services = trimmed == "services:";
+            in_ports = false;
+        }
+        if in_ports
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && indent <= ports_indent
+            && !trimmed.starts_with('-')
+        {
+            in_ports = false;
+        }
+        if in_services && trimmed == "ports:" {
+            in_ports = true;
+            ports_indent = indent;
+            out.push((*line).to_string());
+            continue;
+        }
+        if in_ports && trimmed.starts_with('-') {
+            let raw_spec = trimmed.trim_start_matches('-').trim();
+            if is_public_port_mapping(raw_spec) {
+                let prefix_spaces = " ".repeat(indent);
+                out.push(format!(
+                    "{prefix_spaces}- \"{}\"",
+                    bind_port_localhost(raw_spec)
+                ));
+                continue;
+            }
+        }
+
+        out.push((*line).to_string());
+
+        if in_services && trimmed.to_ascii_lowercase().starts_with("image:") {
+            if let Some(&(s, _)) = svc_ranges.iter().find(|&&(s, e)| idx >= s && idx < e) {
+                if !injected_svc.contains(&s) {
+                    injected_svc.push(s);
+                    if let Some((has_mem, has_pids, has_nnp)) = svc_flags(idx) {
+                        let pad = " ".repeat(indent);
+                        if !has_mem {
+                            out.push(format!("{pad}mem_limit: 256m"));
+                        }
+                        if !has_pids {
+                            out.push(format!("{pad}pids_limit: 200"));
+                        }
+                        if !has_nnp {
+                            out.push(format!("{pad}security_opt:"));
+                            out.push(format!("{pad}  - no-new-privileges:true"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut result = out.join("\n");
+    if compose_yml.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +652,8 @@ mod tests {
             .contains("image: docker.n8n.io/n8nio/n8n:latest"));
         assert!(out.compose_yml.contains("127.0.0.1:5678:5678"));
         assert!(out.compose_yml.contains("mem_limit: 512m"));
+        assert!(out.compose_yml.contains("pids_limit: 200"));
+        assert!(out.compose_yml.contains("no-new-privileges:true"));
         assert!(out.compose_yml.contains("restart: unless-stopped"));
     }
 
@@ -267,10 +661,51 @@ mod tests {
     fn derives_name_from_image_when_omitted() {
         let out = docker_run_to_compose("docker run -d -p 8080:80 nginx:alpine").unwrap();
         assert_eq!(out.service_name, "nginx");
+        assert!(out.compose_yml.contains("127.0.0.1:8080:80"));
+        let rep = inspect_compose_security(&out.compose_yml);
+        assert!(
+            rep.blockers.is_empty() && rep.warnings.is_empty(),
+            "{rep:?}"
+        );
     }
 
     #[test]
     fn rejects_missing_image() {
         assert!(docker_run_to_compose("docker run -d").is_err());
+    }
+
+    #[test]
+    fn security_inspector_catches_blockers_and_hardens_warnings() {
+        let bad = r#"services:
+  app:
+    image: nginx:alpine
+    privileged: true
+    network_mode: host
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc:/host-etc
+"#;
+        let rep = inspect_compose_security(bad);
+        assert!(rep.blockers.len() >= 4, "{rep:?}");
+
+        let warn_only = r#"services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - web_data:/usr/share/nginx/html
+"#;
+        let rep1 = inspect_compose_security(warn_only);
+        assert!(rep1.blockers.is_empty());
+        assert_eq!(rep1.warnings.len(), 4, "{rep1:?}");
+
+        let hardened = harden_compose(warn_only);
+        assert!(hardened.contains("\"127.0.0.1:8080:80\""), "{hardened}");
+        let rep2 = inspect_compose_security(&hardened);
+        assert!(
+            rep2.blockers.is_empty() && rep2.warnings.is_empty(),
+            "{rep2:?}"
+        );
     }
 }

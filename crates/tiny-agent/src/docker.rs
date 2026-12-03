@@ -12,7 +12,7 @@ use bollard::models::{
     SystemDataUsageResponse,
 };
 use bollard::query_parameters::{
-    EventsOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
+    EventsOptionsBuilder, ListContainersOptionsBuilder, ListVolumesOptions, LogsOptionsBuilder,
     PruneBuildOptionsBuilder, PruneImagesOptionsBuilder, RestartContainerOptionsBuilder,
     StatsOptionsBuilder, StopContainerOptionsBuilder,
 };
@@ -749,6 +749,88 @@ impl DockerService {
         Err(DockerError::Api(format!(
             "Container '{id}' không có port {port} được mở hoặc chưa chạy trên mạng Docker"
         )))
+    }
+
+    /// Lists Docker volumes belonging to a compose stack (`com.docker.compose.project` label
+    /// or `<stack>_` prefix), returning validated volume names.
+    pub async fn stack_volumes(&self, stack: &str) -> Result<Vec<String>, DockerError> {
+        let resp = self
+            .client()?
+            .list_volumes(None::<ListVolumesOptions>)
+            .await?;
+        let prefix = format!("{stack}_");
+        let mut vols = Vec::new();
+        for v in resp.volumes.unwrap_or_default() {
+            let name = v.name;
+            if validate_ref(&name).is_err() {
+                continue;
+            }
+            let by_label = v
+                .labels
+                .get("com.docker.compose.project")
+                .is_some_and(|p| p == stack);
+            if by_label || name.starts_with(&prefix) {
+                vols.push(name);
+            }
+        }
+        vols.sort();
+        vols.dedup();
+        Ok(vols)
+    }
+
+    /// Pauses running containers of `stack` and returns their IDs so the caller can unpause them.
+    pub async fn pause_stack(&self, stack: &str) -> Vec<String> {
+        let Ok(c) = self.client() else {
+            return Vec::new();
+        };
+        let Ok(list) = self.list(false).await else {
+            return Vec::new();
+        };
+        let mut paused = Vec::new();
+        for item in list {
+            if item.compose_project.as_deref() == Some(stack)
+                && item.is_running()
+                && c.pause_container(&item.id).await.is_ok()
+            {
+                paused.push(item.id);
+            }
+        }
+        paused
+    }
+
+    pub async fn unpause_containers(&self, ids: &[String]) {
+        let Ok(c) = self.client() else {
+            return;
+        };
+        for id in ids {
+            let _ = c.unpause_container(id).await;
+        }
+    }
+
+    /// Maps image tag -> pinned repo digest (`repo@sha256:...`) for running containers in `stack`.
+    pub async fn stack_image_digests(&self, stack: &str) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let Ok(c) = self.client() else {
+            return map;
+        };
+        let Ok(list) = self.list(false).await else {
+            return map;
+        };
+        for item in list {
+            if item.compose_project.as_deref() != Some(stack) {
+                continue;
+            }
+            if let Ok(info) = c.inspect_image(&item.image).await {
+                if let Some(digests) = info.repo_digests {
+                    if let Some(first) = digests.first() {
+                        if first.contains("@sha256:") {
+                            map.insert(item.image, first.clone());
+                        }
+                    }
+                }
+            }
+        }
+        map
     }
 }
 

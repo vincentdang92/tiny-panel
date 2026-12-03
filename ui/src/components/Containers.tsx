@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  Archive,
   ArrowLeft,
   Download,
   ExternalLink,
@@ -8,6 +9,7 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  SlidersHorizontal,
   Square,
   Stethoscope,
   Terminal,
@@ -28,6 +30,7 @@ import {
 import { formatBytes, formatTime, percent, stateBadge } from "../format";
 import { useT } from "../i18n";
 import { DeployModal } from "./DeployModal";
+import { StackDrawer } from "./StackDrawer";
 import { useUi } from "./UiKit";
 
 interface Props {
@@ -58,6 +61,7 @@ export function Containers({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [showDeploy, setShowDeploy] = useState(false);
   const [editStack, setEditStack] = useState<StackInfo | null>(null);
+  const [manageStack, setManageStack] = useState<StackInfo | null>(null);
   const [stacks, setStacks] = useState<StackInfo[]>([]);
 
   const loadStacks = () => {
@@ -332,34 +336,88 @@ export function Containers({
       )}
 
       {stacks.length > 0 && (
-        <div class="rounded-xl border border-zinc-800 bg-zinc-900/30 p-4 space-y-2.5">
-          <h3 class="text-xs font-semibold text-zinc-300">{t.stacksTitle}</h3>
-          <div class="flex flex-wrap gap-2">
+        <div class="tp-card p-4 space-y-3">
+          <h3 class="text-xs font-semibold text-zinc-200">{t.stacksTitle}</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {stacks.map((s) => (
               <div
                 key={s.name}
-                class="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs"
+                class="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 flex items-center justify-between gap-2"
               >
-                <span class="font-mono text-zinc-200">{s.name}</span>
-                <button
-                  onClick={() => {
-                    setEditStack(s);
-                    setShowDeploy(true);
-                  }}
-                  class="text-emerald-400 hover:underline cursor-pointer"
-                >
-                  {t.edit}
-                </button>
-                <button
-                  onClick={() => removeStack(s)}
-                  class="text-rose-400 hover:underline cursor-pointer"
-                >
-                  {t.remove}
-                </button>
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5">
+                    <span class="font-mono text-xs font-semibold text-zinc-100 truncate">
+                      {s.name}
+                    </span>
+                    {s.mem_limit && (
+                      <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">
+                        {s.mem_limit}
+                      </span>
+                    )}
+                  </div>
+                  <div class="flex items-center gap-2 mt-1 text-[10px] text-zinc-500">
+                    <span>{s.env_items.length} env</span>
+                    {s.has_rollback && (
+                      <span class="text-amber-300">· {t.rollbackReadyBadge}</span>
+                    )}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setManageStack(s)}
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-medium text-emerald-300 cursor-pointer"
+                  >
+                    <SlidersHorizontal size={11} /> {t.manageStack}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const rec = await api<{ filename: string }>(
+                          `/api/stacks/${encodeURIComponent(s.name)}/backups`,
+                          { method: "POST" }
+                        );
+                        ui.toast("ok", `${t.backupCreatedOk} (${rec.filename})`);
+                      } catch (e) {
+                        ui.toast("err", e instanceof ApiErr ? e.message : "Error");
+                      }
+                    }}
+                    title={t.quickBackupBtn}
+                    class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+                  >
+                    <Archive size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeStack(s)}
+                    title={t.remove}
+                    class="p-1.5 rounded-lg text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
         </div>
+      )}
+
+      {manageStack && (
+        <StackDrawer
+          stack={manageStack}
+          onClose={() => setManageStack(null)}
+          onUpdated={() => {
+            loadStacks();
+            onRefresh();
+          }}
+          onEditYaml={() => {
+            const s = manageStack;
+            setManageStack(null);
+            setEditStack(s);
+            setShowDeploy(true);
+          }}
+        />
       )}
 
       {showDeploy && (

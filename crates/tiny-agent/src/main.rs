@@ -4,6 +4,7 @@ mod ai;
 mod alerts;
 mod assistant;
 mod auth;
+mod backup;
 mod caddy;
 mod cli;
 mod commands;

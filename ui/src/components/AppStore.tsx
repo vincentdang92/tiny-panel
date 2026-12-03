@@ -5,8 +5,10 @@ import {
   ExternalLink,
   FileCode2,
   Globe,
+  Loader2,
   Rocket,
   Search,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-preact";
@@ -19,7 +21,9 @@ import {
   type QuickDeployResult,
   type StackInfo,
 } from "../api";
+import { formatBytes } from "../format";
 import { useT } from "../i18n";
+import { AppIcon } from "./AppIcon";
 import { DeployModal } from "./DeployModal";
 import { useUi } from "./UiKit";
 
@@ -27,6 +31,7 @@ interface Props {
   mode: string;
   containers: ContainerView[];
   memAvailableBytes: number | null;
+  memTotalBytes: number | null;
   onDeployed: () => void;
   onOpenDomains: () => void;
   onOpenContainers: () => void;
@@ -41,10 +46,16 @@ const CATEGORIES: ("all" | AppCategory)[] = [
   "database",
 ];
 
+function parseRamMb(hint: string): number {
+  const m = hint.match(/(\d+)/);
+  return m ? Number(m[1]) : 128;
+}
+
 export function AppStore({
   mode,
   containers,
   memAvailableBytes,
+  memTotalBytes,
   onDeployed,
   onOpenDomains,
   onOpenContainers,
@@ -65,6 +76,7 @@ export function AppStore({
   const [domain, setDomain] = useState("");
   const [forceDns, setForceDns] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [stepIdx, setStepIdx] = useState(0);
   const [err, setErr] = useState<string | null>(null);
   const [result, setResult] = useState<QuickDeployResult | null>(null);
 
@@ -74,6 +86,33 @@ export function AppStore({
   };
 
   useEffect(loadData, []);
+
+  useEffect(() => {
+    if (!selectedTpl) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        setSelectedTpl(null);
+        setResult(null);
+        setErr(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedTpl, busy]);
+
+  useEffect(() => {
+    if (!busy) {
+      setStepIdx(0);
+      return;
+    }
+    setStepIdx(0);
+    const t1 = setTimeout(() => setStepIdx(1), 1200);
+    const t2 = setTimeout(() => setStepIdx(2), 4500);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [busy]);
 
   const installedNames = useMemo(() => {
     const s = new Set<string>();
@@ -170,7 +209,17 @@ export function AppStore({
     }
   }
 
-  const lowRam = memAvailableBytes !== null && memAvailableBytes < 220 * 1024 * 1024;
+  const capacity = useMemo(() => {
+    if (!selectedTpl || memTotalBytes == null || memAvailableBytes == null || memTotalBytes <= 0) {
+      return null;
+    }
+    const appBytes = parseRamMb(selectedTpl.ram_hint) * 1024 * 1024;
+    const usedBytes = Math.max(0, memTotalBytes - memAvailableBytes);
+    const usedPct = Math.min(100, (usedBytes / memTotalBytes) * 100);
+    const appPct = Math.min(100 - usedPct, (appBytes / memTotalBytes) * 100);
+    const tight = appBytes > memAvailableBytes * 0.85 || memAvailableBytes < 220 * 1024 * 1024;
+    return { appBytes, usedPct, appPct, tight };
+  }, [selectedTpl, memTotalBytes, memAvailableBytes]);
 
   return (
     <div class="space-y-5">
@@ -188,7 +237,7 @@ export function AppStore({
             setCustomInitialTpl(null);
             setCustomDeployOpen(true);
           }}
-          class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition cursor-pointer"
+          class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-zinc-700/80 bg-zinc-900/80 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition cursor-pointer"
         >
           <FileCode2 size={14} /> {t.storeCustomDeploy}
         </button>
@@ -201,10 +250,10 @@ export function AppStore({
               key={c}
               type="button"
               onClick={() => setCat(c)}
-              class={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer ${
+              class={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition cursor-pointer ${
                 cat === c
                   ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                  : "border border-zinc-800 bg-zinc-900/50 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
+                  : "border border-zinc-800/90 bg-zinc-900/50 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
               }`}
             >
               <span>{catLabel(c)}</span>
@@ -220,7 +269,7 @@ export function AppStore({
             value={query}
             onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
             placeholder={t.storeSearch}
-            class="w-full rounded-lg border border-zinc-800 bg-zinc-900/60 pl-8 pr-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
+            class="w-full rounded-xl border border-zinc-800 bg-zinc-900/70 pl-8 pr-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
           />
         </div>
       </div>
@@ -233,37 +282,38 @@ export function AppStore({
             <div
               key={tpl.id}
               onClick={() => openQuickModal(tpl)}
-              class="group rounded-xl border border-zinc-800 bg-zinc-900/50 hover:border-emerald-500/40 hover:bg-zinc-900 p-4 flex flex-col justify-between gap-3 transition cursor-pointer"
+              class="group tp-card hover:border-emerald-500/45 hover:bg-zinc-900/90 p-4 flex flex-col justify-between gap-3.5 transition cursor-pointer"
             >
-              <div class="space-y-2">
+              <div class="space-y-3">
                 <div class="flex items-start justify-between gap-2">
-                  <div class="flex items-center gap-2.5 min-w-0">
-                    <span class="h-9 w-9 rounded-lg bg-zinc-800/80 border border-zinc-700/60 flex items-center justify-center text-lg shrink-0">
-                      {tpl.icon}
-                    </span>
+                  <div class="flex items-center gap-3 min-w-0">
+                    <AppIcon id={tpl.id} category={tpl.category} size="md" />
                     <div class="min-w-0">
                       <h3 class="text-sm font-semibold text-zinc-100 truncate group-hover:text-emerald-300 transition">
                         {tpl.name}
                       </h3>
-                      <div class="flex items-center gap-1.5 mt-0.5">
-                        <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">
-                          ~{tpl.ram_hint}
-                        </span>
-                        {isInstalled && (
-                          <span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                            {t.installedBadge}
-                          </span>
-                        )}
-                      </div>
+                      <div class="text-[11px] text-zinc-500 font-mono">~{tpl.ram_hint} RAM</div>
                     </div>
                   </div>
+                  {isInstalled && (
+                    <span class="shrink-0 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      {t.installedBadge}
+                    </span>
+                  )}
                 </div>
                 <p class="text-xs text-zinc-400 leading-relaxed">{desc}</p>
               </div>
 
-              <div class="flex items-center justify-between pt-2 border-t border-zinc-800/70">
-                <span class="text-[11px] text-zinc-500">{catLabel(tpl.category)}</span>
-                <span class="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 group-hover:text-emerald-300">
+              <div class="flex items-center justify-between gap-2 pt-2.5 border-t border-zinc-800/70">
+                <div class="flex items-center gap-1.5">
+                  <span class="text-[10px] px-2 py-0.5 rounded-md bg-zinc-800/80 text-zinc-300 border border-zinc-700/60">
+                    {t.tagOneClick}
+                  </span>
+                  <span class="text-[10px] px-2 py-0.5 rounded-md bg-zinc-950/70 text-zinc-400 border border-zinc-800">
+                    {catLabel(tpl.category)}
+                  </span>
+                </div>
+                <span class="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 group-hover:text-emerald-300 shrink-0">
                   <Rocket size={13} /> {t.quickInstallBtn}
                 </span>
               </div>
@@ -272,38 +322,42 @@ export function AppStore({
         })}
       </div>
 
+      {/* Right Slide-Over Deploy Drawer */}
       {selectedTpl && (
         <div
-          class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+          class="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-xs"
           onClick={(e) => {
             if (e.target === e.currentTarget) closeQuickModal();
           }}
         >
-          <div class="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900 shadow-2xl overflow-hidden">
-            <div class="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800">
-              <div class="flex items-center gap-2.5 min-w-0">
-                <span class="text-lg">{selectedTpl.icon}</span>
+          <div class="w-full max-w-md h-full bg-zinc-950 border-l border-zinc-800 shadow-2xl flex flex-col">
+            <div class="flex items-center justify-between px-5 py-4 border-b border-zinc-800">
+              <div class="flex items-center gap-3 min-w-0">
+                <AppIcon id={selectedTpl.id} category={selectedTpl.category} size="lg" />
                 <div class="min-w-0">
                   <div class="text-sm font-semibold text-zinc-100 truncate">
                     {selectedTpl.name}
                   </div>
-                  <div class="text-[11px] text-zinc-400">~{selectedTpl.ram_hint} RAM</div>
+                  <div class="text-[11px] text-zinc-400">
+                    {catLabel(selectedTpl.category)} · ~{selectedTpl.ram_hint} RAM
+                  </div>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={closeQuickModal}
-                class="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                disabled={busy}
+                class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 disabled:opacity-40 cursor-pointer"
               >
                 <X size={16} />
               </button>
             </div>
 
             {result ? (
-              <div class="p-5 space-y-4">
+              <div class="flex-1 overflow-y-auto p-5 space-y-5">
                 <div class="flex items-start gap-3">
-                  <div class="h-9 w-9 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
-                    <CheckCircle2 size={18} />
+                  <div class="h-10 w-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+                    <CheckCircle2 size={20} />
                   </div>
                   <div class="space-y-1 min-w-0">
                     <h3 class="text-sm font-semibold text-zinc-100">{t.installDoneTitle}</h3>
@@ -319,7 +373,7 @@ export function AppStore({
                     href={result.url}
                     target="_blank"
                     rel="noreferrer"
-                    class="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white transition"
+                    class="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white transition"
                   >
                     <ExternalLink size={14} />
                     {t.openWebsiteBtn} ({result.url})
@@ -327,7 +381,7 @@ export function AppStore({
                 )}
 
                 {result.domain_error && (
-                  <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 space-y-2 text-xs text-amber-200">
+                  <div class="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 space-y-2 text-xs text-amber-200">
                     <p>{t.domainRetryHint}</p>
                     <p class="font-mono text-amber-300">{result.domain_error}</p>
                     <button
@@ -336,7 +390,7 @@ export function AppStore({
                         setSelectedTpl(null);
                         onOpenDomains();
                       }}
-                      class="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-medium cursor-pointer"
+                      class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-medium cursor-pointer"
                     >
                       <Globe size={12} /> {t.openDomainsTab}
                     </button>
@@ -344,7 +398,7 @@ export function AppStore({
                 )}
 
                 {!result.url && !result.domain_error && (
-                  <div class="rounded-lg border border-zinc-800 bg-zinc-950 p-3 space-y-2 text-xs text-zinc-300">
+                  <div class="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3.5 space-y-2 text-xs text-zinc-300">
                     <p class="text-zinc-400">{t.localAccessHint}</p>
                     <pre class="font-mono text-[11px] text-emerald-300 overflow-x-auto">
                       {`ssh -L ${result.local_port}:127.0.0.1:${result.local_port} root@<IP-VPS>`}
@@ -355,97 +409,182 @@ export function AppStore({
                   </div>
                 )}
 
-                <div class="flex justify-end gap-2 pt-1">
+                <div class="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
                     onClick={() => {
                       setSelectedTpl(null);
                       onOpenContainers();
                     }}
-                    class="px-3.5 py-1.5 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                    class="px-3.5 py-2 rounded-xl border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
                   >
                     {t.viewContainersBtn}
                   </button>
                   <button
                     type="button"
                     onClick={closeQuickModal}
-                    class="px-4 py-1.5 rounded-lg bg-zinc-100 hover:bg-white text-xs font-medium text-zinc-950 cursor-pointer"
+                    class="px-4 py-2 rounded-xl bg-zinc-100 hover:bg-white text-xs font-medium text-zinc-950 cursor-pointer"
                   >
                     {t.doneBtn}
                   </button>
                 </div>
               </div>
             ) : (
-              <form onSubmit={submitQuickDeploy} class="p-5 space-y-4">
-                <p class="text-xs text-zinc-400">{t.quickModalSub}</p>
+              <form onSubmit={submitQuickDeploy} class="flex-1 flex flex-col min-h-0">
+                <div class="flex-1 overflow-y-auto p-5 space-y-4">
+                  <p class="text-xs text-zinc-400 leading-relaxed">
+                    {lang === "en" ? selectedTpl.description_en : selectedTpl.description}
+                  </p>
 
-                {lowRam && (
-                  <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 flex items-start gap-2 text-xs text-amber-200">
-                    <AlertTriangle size={14} class="shrink-0 mt-0.5 text-amber-400" />
-                    <span>{t.lowRamWarn}</span>
+                  {/* VPS Capacity Check */}
+                  {capacity && memAvailableBytes !== null && (
+                    <div
+                      class={`rounded-xl border p-3.5 space-y-2.5 ${
+                        capacity.tight
+                          ? "border-amber-500/30 bg-amber-500/8"
+                          : "border-zinc-800 bg-zinc-900/70"
+                      }`}
+                    >
+                      <div class="flex items-center justify-between text-xs">
+                        <span class="font-medium text-zinc-200 flex items-center gap-1.5">
+                          {capacity.tight ? (
+                            <AlertTriangle size={13} class="text-amber-400" />
+                          ) : (
+                            <ShieldCheck size={13} class="text-emerald-400" />
+                          )}
+                          {t.capacityTitle}
+                        </span>
+                        <span
+                          class={`text-[11px] font-medium ${
+                            capacity.tight ? "text-amber-300" : "text-emerald-300"
+                          }`}
+                        >
+                          {capacity.tight ? t.capacityTight : t.capacityOk}
+                        </span>
+                      </div>
+
+                      <div class="h-2 w-full rounded-full bg-zinc-800 overflow-hidden flex">
+                        <div
+                          class="h-full bg-sky-500/80"
+                          style={{ width: `${capacity.usedPct.toFixed(1)}%` }}
+                        />
+                        <div
+                          class={`h-full ${capacity.tight ? "bg-amber-400" : "bg-emerald-400"}`}
+                          style={{ width: `${capacity.appPct.toFixed(1)}%` }}
+                        />
+                      </div>
+
+                      <div class="flex justify-between text-[11px] text-zinc-400 font-mono">
+                        <span>
+                          {t.capacityDetail} {selectedTpl.ram_hint}
+                        </span>
+                        <span>
+                          {t.capacityFree}: {formatBytes(memAvailableBytes)}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {err && (
+                    <pre class="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 whitespace-pre-wrap font-mono">
+                      {err}
+                    </pre>
+                  )}
+
+                  <div>
+                    <label class="block text-xs font-medium text-zinc-300 mb-1.5">
+                      {t.appNameLabel}
+                    </label>
+                    <input
+                      type="text"
+                      value={stackName}
+                      disabled={busy}
+                      onInput={(e) => setStackName((e.target as HTMLInputElement).value)}
+                      placeholder={selectedTpl.id}
+                      class="w-full rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
+                    />
+                    <p class="text-[11px] text-zinc-500 mt-1">{t.appNameHint}</p>
                   </div>
-                )}
 
-                {err && (
-                  <pre class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 whitespace-pre-wrap font-mono">
-                    {err}
-                  </pre>
-                )}
+                  {selectedTpl.web &&
+                    (mode === "standalone" ? (
+                      <div class="space-y-2">
+                        <label class="block text-xs font-medium text-zinc-300">
+                          {t.domainOptionalLabel}
+                        </label>
+                        <input
+                          type="text"
+                          value={domain}
+                          disabled={busy}
+                          onInput={(e) => setDomain((e.target as HTMLInputElement).value)}
+                          placeholder={t.domainOptionalPlaceholder}
+                          class="w-full rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
+                        />
+                        <p class="text-[11px] text-zinc-500 leading-relaxed">
+                          {t.domainAutoSslHint}
+                        </p>
+                        {domain.trim() && (
+                          <label class="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer pt-0.5">
+                            <input
+                              type="checkbox"
+                              checked={forceDns}
+                              disabled={busy}
+                              onChange={(e) => setForceDns((e.target as HTMLInputElement).checked)}
+                              class="rounded border-zinc-700 bg-zinc-950 text-emerald-500"
+                            />
+                            <span>{t.skipIpCheck}</span>
+                          </label>
+                        )}
+                      </div>
+                    ) : (
+                      <div class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-[11px] text-zinc-400 leading-relaxed">
+                        {t.sidecarNoDomainHint}
+                      </div>
+                    ))}
 
-                <div>
-                  <label class="block text-xs text-zinc-300 mb-1">{t.appNameLabel}</label>
-                  <input
-                    type="text"
-                    value={stackName}
-                    onInput={(e) => setStackName((e.target as HTMLInputElement).value)}
-                    placeholder={selectedTpl.id}
-                    class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                  />
-                  <p class="text-[11px] text-zinc-500 mt-1">{t.appNameHint}</p>
+                  {busy && (
+                    <div class="rounded-xl border border-emerald-500/30 bg-emerald-500/8 p-3.5 space-y-2">
+                      {[t.step1Config, t.step2Pull, t.step3Ssl].map((label, idx) => {
+                        const done = idx < stepIdx;
+                        const active = idx === stepIdx;
+                        return (
+                          <div key={label} class="flex items-center gap-2 text-xs">
+                            {done ? (
+                              <CheckCircle2 size={14} class="text-emerald-400 shrink-0" />
+                            ) : active ? (
+                              <Loader2 size={14} class="text-emerald-400 animate-spin shrink-0" />
+                            ) : (
+                              <span class="h-3.5 w-3.5 rounded-full border border-zinc-700 shrink-0" />
+                            )}
+                            <span
+                              class={
+                                done
+                                  ? "text-emerald-300"
+                                  : active
+                                    ? "text-zinc-100 font-medium"
+                                    : "text-zinc-500"
+                              }
+                            >
+                              {label}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
-                {selectedTpl.web &&
-                  (mode === "standalone" ? (
-                    <div class="space-y-2">
-                      <label class="block text-xs text-zinc-300">{t.domainOptionalLabel}</label>
-                      <input
-                        type="text"
-                        value={domain}
-                        onInput={(e) => setDomain((e.target as HTMLInputElement).value)}
-                        placeholder={t.domainOptionalPlaceholder}
-                        class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                      />
-                      <p class="text-[11px] text-zinc-500 leading-relaxed">
-                        {t.domainAutoSslHint}
-                      </p>
-                      {domain.trim() && (
-                        <label class="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer pt-0.5">
-                          <input
-                            type="checkbox"
-                            checked={forceDns}
-                            onChange={(e) => setForceDns((e.target as HTMLInputElement).checked)}
-                            class="rounded border-zinc-700 bg-zinc-950 text-emerald-500"
-                          />
-                          <span>{t.skipIpCheck}</span>
-                        </label>
-                      )}
-                    </div>
-                  ) : (
-                    <div class="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-[11px] text-zinc-400 leading-relaxed">
-                      {t.sidecarNoDomainHint}
-                    </div>
-                  ))}
-
-                <div class="flex items-center justify-between pt-2 border-t border-zinc-800/80">
+                <div class="px-5 py-3.5 border-t border-zinc-800 bg-zinc-950 flex items-center justify-between gap-2">
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => {
                       const tpl = selectedTpl;
                       setSelectedTpl(null);
                       setCustomInitialTpl(tpl);
                       setCustomDeployOpen(true);
                     }}
-                    class="text-[11px] text-zinc-400 hover:text-emerald-400 cursor-pointer"
+                    class="text-[11px] text-zinc-400 hover:text-emerald-400 cursor-pointer disabled:opacity-40"
                   >
                     {t.advancedEditYaml}
                   </button>
@@ -455,16 +594,20 @@ export function AppStore({
                       type="button"
                       onClick={closeQuickModal}
                       disabled={busy}
-                      class="px-3 py-2 rounded-lg border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                      class="px-3 py-2 rounded-xl border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer disabled:opacity-40"
                     >
                       {t.cancel}
                     </button>
                     <button
                       type="submit"
                       disabled={busy}
-                      class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+                      class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
                     >
-                      <Rocket size={13} />
+                      {busy ? (
+                        <Loader2 size={13} class="animate-spin" />
+                      ) : (
+                        <Rocket size={13} />
+                      )}
                       {busy ? t.installingBtn : t.installNowBtn}
                     </button>
                   </div>

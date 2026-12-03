@@ -1,5 +1,16 @@
 import { useEffect, useState } from "preact/hooks";
-import { CheckCircle2, ExternalLink, Globe, Plus, ShieldCheck, Trash2, Zap } from "lucide-preact";
+import {
+  CheckCircle2,
+  ExternalLink,
+  Globe,
+  Lock,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  Unlock,
+  X,
+  Zap,
+} from "lucide-preact";
 import { api, ApiErr, type ContainerView, type DomainRecord, type DomainsResponse } from "../api";
 import { useT } from "../i18n";
 import { useUi } from "./UiKit";
@@ -17,8 +28,16 @@ export function Domains({ containers, onModeChanged }: Props) {
   const [container, setContainer] = useState("");
   const [port, setPort] = useState("80");
   const [force, setForce] = useState(false);
+  const [addAuth, setAddAuth] = useState(false);
+  const [addUser, setAddUser] = useState("admin");
+  const [addPass, setAddPass] = useState("");
   const [saving, setSaving] = useState(false);
   const [switchingMode, setSwitchingMode] = useState(false);
+
+  const [lockDomain, setLockDomain] = useState<DomainRecord | null>(null);
+  const [lockUser, setLockUser] = useState("admin");
+  const [lockPass, setLockPass] = useState("");
+  const [savingLock, setSavingLock] = useState(false);
 
   const load = () => {
     api<DomainsResponse>("/api/domains")
@@ -46,15 +65,64 @@ export function Domains({ containers, onModeChanged }: Props) {
           container: container.trim(),
           port: Number(port),
           force,
+          ...(addAuth
+            ? {
+                basic_auth_user: addUser.trim(),
+                basic_auth_password: addPass,
+              }
+            : {}),
         }),
       });
       setDomain("");
+      setAddAuth(false);
+      setAddPass("");
       ui.toast("ok", `https://${rec.domain} -> ${rec.container_name}:${rec.container_port}`);
       load();
     } catch (err) {
       ui.toast("err", err instanceof ApiErr ? err.message : "Error");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function saveLock(e: Event) {
+    e.preventDefault();
+    if (!lockDomain) return;
+    setSavingLock(true);
+    try {
+      await api(`/api/domains/${encodeURIComponent(lockDomain.domain)}/auth`, {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: true,
+          username: lockUser.trim(),
+          password: lockPass,
+        }),
+      });
+      ui.toast("ok", t.lockSavedOk);
+      setLockDomain(null);
+      setLockPass("");
+      load();
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setSavingLock(false);
+    }
+  }
+
+  async function clearLock(d: DomainRecord) {
+    setSavingLock(true);
+    try {
+      await api(`/api/domains/${encodeURIComponent(d.domain)}/auth`, {
+        method: "PUT",
+        body: JSON.stringify({ enabled: false }),
+      });
+      ui.toast("ok", t.lockRemovedOk);
+      setLockDomain(null);
+      load();
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setSavingLock(false);
     }
   }
 
@@ -144,6 +212,10 @@ export function Domains({ containers, onModeChanged }: Props) {
         </div>
         {data && (
           <div class="flex items-center gap-2">
+            <span class="hidden sm:inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 text-emerald-300">
+              <ShieldCheck size={12} />
+              {t.secHeadersActive}
+            </span>
             <span
               class={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full border ${
                 data.caddy_running
@@ -207,24 +279,64 @@ export function Domains({ containers, onModeChanged }: Props) {
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <label class="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={force}
-              onChange={(e) => setForce((e.target as HTMLInputElement).checked)}
-              class="accent-emerald-500"
-            />
-            {t.skipIpCheck}
-          </label>
-          <button
-            type="submit"
-            disabled={saving || !container}
-            class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
-          >
-            <Plus size={14} />
-            {saving ? t.attaching : t.attachDomainBtn}
-          </button>
+        <div class="space-y-2.5 pt-1">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-col gap-1.5">
+              <label class="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={force}
+                  onChange={(e) => setForce((e.target as HTMLInputElement).checked)}
+                  class="accent-emerald-500"
+                />
+                {t.skipIpCheck}
+              </label>
+              <label class="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={addAuth}
+                  onChange={(e) => setAddAuth((e.target as HTMLInputElement).checked)}
+                  class="accent-emerald-500"
+                />
+                <Lock size={12} class="text-emerald-400" />
+                {t.basicAuthOptional}
+              </label>
+            </div>
+            <button
+              type="submit"
+              disabled={saving || !container}
+              class="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+            >
+              <Plus size={14} />
+              {saving ? t.attaching : t.attachDomainBtn}
+            </button>
+          </div>
+
+          {addAuth && (
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-zinc-800/80">
+              <div>
+                <label class="block text-[11px] text-zinc-400 mb-1">{t.basicAuthUser}</label>
+                <input
+                  type="text"
+                  required
+                  value={addUser}
+                  onInput={(e) => setAddUser((e.target as HTMLInputElement).value)}
+                  class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label class="block text-[11px] text-zinc-400 mb-1">{t.basicAuthPass}</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={addPass}
+                  onInput={(e) => setAddPass((e.target as HTMLInputElement).value)}
+                  class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          )}
         </div>
       </form>
 
@@ -237,34 +349,59 @@ export function Domains({ containers, onModeChanged }: Props) {
               <tr>
                 <th class="py-2.5 px-4 font-medium">{t.colDomain}</th>
                 <th class="py-2.5 px-3 font-medium">{t.colTarget}</th>
-                <th class="py-2.5 px-4 font-medium text-right">{t.delete}</th>
+                <th class="py-2.5 px-4 font-medium text-right">{t.colActions}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-zinc-800/70">
               {data.domains.map((d) => (
                 <tr key={d.domain} class="hover:bg-zinc-900/60">
                   <td class="py-2.5 px-4">
-                    <a
-                      href={`https://${d.domain}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      class="inline-flex items-center gap-1.5 font-mono text-emerald-400 hover:underline"
-                    >
-                      https://{d.domain}
-                      <ExternalLink size={12} />
-                    </a>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <a
+                        href={`https://${d.domain}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        class="inline-flex items-center gap-1.5 font-mono text-emerald-400 hover:underline"
+                      >
+                        https://{d.domain}
+                        <ExternalLink size={12} />
+                      </a>
+                      {d.basic_auth_user && (
+                        <span class="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                          <Lock size={10} /> {t.domainLockedBadge} ({d.basic_auth_user})
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td class="py-2.5 px-3 font-mono text-zinc-300">
                     {d.container_name}:{d.container_port}
                   </td>
-                  <td class="py-2.5 px-4 text-right">
-                    <button
-                      onClick={() => remove(d.domain)}
-                      class="p-1.5 rounded text-rose-400 hover:bg-rose-500/15 cursor-pointer"
-                      title={t.remove}
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                  <td class="py-2.5 px-4 text-right whitespace-nowrap">
+                    <div class="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLockDomain(d);
+                          setLockUser(d.basic_auth_user ?? "admin");
+                          setLockPass("");
+                        }}
+                        class={`p-1.5 rounded cursor-pointer ${
+                          d.basic_auth_user
+                            ? "text-emerald-400 hover:bg-emerald-500/15"
+                            : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
+                        }`}
+                        title={t.domainLockBtn}
+                      >
+                        {d.basic_auth_user ? <Lock size={14} /> : <Unlock size={14} />}
+                      </button>
+                      <button
+                        onClick={() => remove(d.domain)}
+                        class="p-1.5 rounded text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                        title={t.remove}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -272,6 +409,88 @@ export function Domains({ containers, onModeChanged }: Props) {
           </table>
         )}
       </div>
+
+      {lockDomain && (
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !savingLock) setLockDomain(null);
+          }}
+        >
+          <form onSubmit={saveLock} class="w-full max-w-sm tp-card p-5 space-y-4 shadow-2xl">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Lock size={15} class="text-emerald-400" /> {t.lockModalTitle}
+              </div>
+              <button
+                type="button"
+                disabled={savingLock}
+                onClick={() => setLockDomain(null)}
+                class="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <p class="text-xs text-zinc-400">
+              <span class="font-mono text-emerald-300">{lockDomain.domain}</span> — {t.lockModalDesc}
+            </p>
+            <div class="space-y-2.5">
+              <div>
+                <label class="block text-xs text-zinc-400 mb-1">{t.basicAuthUser}</label>
+                <input
+                  type="text"
+                  required
+                  value={lockUser}
+                  onInput={(e) => setLockUser((e.target as HTMLInputElement).value)}
+                  class="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label class="block text-xs text-zinc-400 mb-1">{t.basicAuthPass}</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={lockPass}
+                  onInput={(e) => setLockPass((e.target as HTMLInputElement).value)}
+                  class="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+            </div>
+            <div class="flex items-center justify-between gap-2 pt-1">
+              {lockDomain.basic_auth_user ? (
+                <button
+                  type="button"
+                  disabled={savingLock}
+                  onClick={() => clearLock(lockDomain)}
+                  class="px-3 py-1.5 rounded-xl border border-rose-500/35 text-xs text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                >
+                  {t.removeLockBtn}
+                </button>
+              ) : (
+                <span />
+              )}
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingLock}
+                  onClick={() => setLockDomain(null)}
+                  class="px-3 py-1.5 rounded-xl border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingLock}
+                  class="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white cursor-pointer"
+                >
+                  {t.saveLockBtn}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

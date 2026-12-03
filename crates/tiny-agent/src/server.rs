@@ -23,6 +23,7 @@ use crate::ai::{self, AiConfigUpdate, AiConfigView};
 use crate::alerts::{self, AlertsConfigUpdate, AlertsConfigView};
 use crate::assistant::{self, ActionResult, ChatMsg, ChatReply, PlannedAction};
 use crate::auth::{self, sha256_hex, RateLimiter, SESSION_COOKIE, SESSION_TTL_SECS};
+use crate::backup::{self, BackupRecord};
 use crate::caddy;
 use crate::commands;
 use crate::docker::{
@@ -153,13 +154,38 @@ pub fn router(state: AppState) -> Router {
             "/api/domains/{domain}",
             axum::routing::delete(delete_domain),
         )
+        .route(
+            "/api/domains/{domain}/auth",
+            axum::routing::put(put_domain_auth),
+        )
         .route("/api/templates", get(list_templates))
         .route("/api/stacks/convert-run", post(convert_docker_run))
+        .route("/api/stacks/security-check", post(check_stack_security))
         .route("/api/stacks/quick", post(quick_deploy))
         .route("/api/chat", post(chat))
         .route("/api/chat/execute", post(chat_execute))
         .route("/api/stacks", get(list_stacks).post(deploy_stack))
         .route("/api/stacks/{name}", axum::routing::delete(delete_stack))
+        .route(
+            "/api/stacks/{name}/config",
+            axum::routing::put(put_stack_config),
+        )
+        .route("/api/stacks/{name}/update", post(update_stack_images))
+        .route("/api/stacks/{name}/rollback", post(rollback_stack))
+        .route("/api/stacks/{name}/backups", post(create_stack_backup))
+        .route("/api/backups", get(list_backups))
+        .route(
+            "/api/backups/upload",
+            post(upload_backup).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/backups/{stack}/{filename}",
+            get(download_backup).delete(delete_backup),
+        )
+        .route(
+            "/api/backups/{stack}/{filename}/restore",
+            post(restore_backup),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -687,6 +713,10 @@ struct AddDomainRequest {
     port: u16,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    basic_auth_user: Option<String>,
+    #[serde(default)]
+    basic_auth_password: Option<String>,
 }
 
 async fn add_domain(
@@ -699,7 +729,35 @@ async fn add_domain(
             "Chức năng Domain/SSL chỉ khả dụng ở chế độ Standalone",
         ));
     }
-    let rec = caddy::add_domain(
+    let auth_pair = match (
+        body.basic_auth_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        body.basic_auth_password
+            .as_deref()
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(u), Some(p)) => {
+            let user = caddy::validate_basic_user(u)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+            let pw = p.to_string();
+            let hash = tokio::task::spawn_blocking(move || caddy::hash_basic_password(&pw))
+                .await
+                .map_err(|e| anyhow!("bcrypt task: {e}"))?
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+            Some((user, hash))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Cần nhập đủ tên đăng nhập và mật khẩu để bật khoá domain",
+            ));
+        }
+    };
+
+    let mut rec = caddy::add_domain(
         caddy::DEFAULT_ADMIN_URL,
         &st.db,
         &st.docker,
@@ -710,6 +768,22 @@ async fn add_domain(
     )
     .await
     .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    if let Some((user, hash)) = auth_pair {
+        if let Err(e) = caddy::update_domain_auth(
+            caddy::DEFAULT_ADMIN_URL,
+            &st.db,
+            &st.docker,
+            &rec.domain,
+            Some((user.clone(), hash)),
+        )
+        .await
+        {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, e.to_string()));
+        }
+        rec.basic_auth_user = Some(user);
+    }
+
     st.db.audit_best_effort(
         &current_actor(&st),
         "domain_added",
@@ -717,6 +791,59 @@ async fn add_domain(
         Some(&format!("{}:{}", rec.container_name, rec.container_port)),
     );
     Ok(Json(rec))
+}
+
+#[derive(Debug, Deserialize)]
+struct DomainAuthRequest {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn put_domain_auth(
+    State(st): State<AppState>,
+    Path(domain): Path<String>,
+    Json(body): Json<DomainAuthRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if st.current_mode() != "standalone" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Chức năng Domain/SSL chỉ khả dụng ở chế độ Standalone",
+        ));
+    }
+    let auth = if body.enabled {
+        let u = body.username.as_deref().unwrap_or("");
+        let p = body.password.as_deref().unwrap_or("");
+        let user = caddy::validate_basic_user(u)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let pw = p.to_string();
+        let hash = tokio::task::spawn_blocking(move || caddy::hash_basic_password(&pw))
+            .await
+            .map_err(|e| anyhow!("bcrypt task: {e}"))?
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        Some((user, hash))
+    } else {
+        None
+    };
+
+    caddy::update_domain_auth(caddy::DEFAULT_ADMIN_URL, &st.db, &st.docker, &domain, auth)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        if body.enabled {
+            "domain_auth_enabled"
+        } else {
+            "domain_auth_disabled"
+        },
+        Some(&domain),
+        None,
+    );
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn delete_domain(
@@ -789,6 +916,276 @@ async fn convert_docker_run(Json(body): Json<ConvertRunRequest>) -> Result<Json<
     Ok(Json(json!({
         "name": out.service_name,
         "compose_yml": out.compose_yml,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SecurityCheckRequest {
+    compose_yml: String,
+}
+
+async fn check_stack_security(Json(body): Json<SecurityCheckRequest>) -> Json<Value> {
+    let report = tiny_core::compose::inspect_compose_security(&body.compose_yml);
+    let hardened_yml = tiny_core::compose::harden_compose(&body.compose_yml);
+    Json(json!({
+        "blockers": report.blockers,
+        "warnings": report.warnings,
+        "hardened_yml": hardened_yml,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateStackConfigRequest {
+    env_items: Vec<stacks::StackEnvItem>,
+    #[serde(default)]
+    mem_limit: Option<String>,
+}
+
+async fn put_stack_config(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<UpdateStackConfigRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let output = stacks::update_stack_config(&st.data_dir, &name, body.env_items, body.mem_limit)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "stack_config_updated",
+        Some(&name),
+        None,
+    );
+    Ok(Json(json!({ "ok": true, "output": output })))
+}
+
+async fn update_stack_images(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<stacks::StackUpdateResult>, ApiError> {
+    let res = stacks::pull_and_update_stack(&st.data_dir, &st.docker, &name)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db
+        .audit_best_effort(&current_actor(&st), "stack_updated", Some(&name), None);
+    Ok(Json(res))
+}
+
+async fn rollback_stack(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let output = stacks::rollback_stack(&st.data_dir, &name)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db
+        .audit_best_effort(&current_actor(&st), "stack_rollback", Some(&name), None);
+    Ok(Json(json!({ "ok": true, "output": output })))
+}
+
+// ---- backups ----
+
+async fn list_backups(State(st): State<AppState>) -> Result<Json<Vec<BackupRecord>>, ApiError> {
+    Ok(Json(backup::list_backups(&st.data_dir)?))
+}
+
+async fn create_stack_backup(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<BackupRecord>, ApiError> {
+    let rec = backup::create_backup(&st.data_dir, &st.docker, &name)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "backup_created",
+        Some(&rec.stack),
+        Some(&rec.filename),
+    );
+    Ok(Json(rec))
+}
+
+async fn download_backup(
+    State(st): State<AppState>,
+    Path((stack, filename)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let path = backup::backup_file_path(&st.data_dir, &stack, &filename)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let meta = tokio::fs::metadata(&path).await.map_err(|_| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("Không tìm thấy file backup '{filename}'"),
+        )
+    })?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((axum::body::Bytes::from(buf), f)))
+        }
+    });
+
+    let disp = format!("attachment; filename=\"{filename}\"");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/gzip"),
+    );
+    if let Ok(v) = header::HeaderValue::from_str(&disp) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(&meta.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, v);
+    }
+
+    Ok((headers, axum::body::Body::from_stream(stream)).into_response())
+}
+
+async fn delete_backup(
+    State(st): State<AppState>,
+    Path((stack, filename)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let ok = backup::delete_backup(&st.data_dir, &stack, &filename)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if ok {
+        st.db.audit_best_effort(
+            &current_actor(&st),
+            "backup_deleted",
+            Some(&stack),
+            Some(&filename),
+        );
+    }
+    Ok(Json(json!({ "ok": ok })))
+}
+
+async fn restore_backup(
+    State(st): State<AppState>,
+    Path((stack, filename)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let output = backup::restore_backup(&st.data_dir, &stack, &filename)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "backup_restored",
+        Some(&stack),
+        Some(&filename),
+    );
+    Ok(Json(json!({ "ok": true, "output": output })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadBackupQuery {
+    stack: String,
+    #[serde(default)]
+    restore: bool,
+}
+
+async fn upload_backup(
+    State(st): State<AppState>,
+    Query(q): Query<UploadBackupQuery>,
+    body: axum::body::Body,
+) -> Result<Json<Value>, ApiError> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let stack = stacks::validate_stack_name(&q.stack)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let ts = now_unix();
+    let filename = format!("{stack}-upload-{ts}.tar.gz");
+    let dest = backup::backup_file_path(&st.data_dir, &stack, &filename)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let tmp = dest.with_extension("part");
+
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut stream = body.into_data_stream();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, e.to_string()));
+            }
+        };
+        total += bytes.len() as u64;
+        if total > backup::MAX_BACKUP_UPLOAD_BYTES {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "File backup vượt quá 512 MiB",
+            ));
+        }
+        if let Err(e) = file.write_all(&bytes).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            ));
+        }
+    }
+    if let Err(e) = file.flush().await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        ));
+    }
+    drop(file);
+
+    if total == 0 {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "File backup trống"));
+    }
+
+    if let Err(e) = backup::verify_archive_safe(&tmp).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, e.to_string()));
+    }
+    tokio::fs::rename(&tmp, &dest)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::store::set_mode(&dest, 0o600).ok();
+
+    let mut restore_output: Option<String> = None;
+    if q.restore {
+        let out = backup::restore_backup(&st.data_dir, &stack, &filename)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        restore_output = Some(out);
+    }
+
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        if q.restore {
+            "backup_uploaded_restored"
+        } else {
+            "backup_uploaded"
+        },
+        Some(&stack),
+        Some(&filename),
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "backup": BackupRecord {
+            stack,
+            filename,
+            size_bytes: total,
+            created_at: ts,
+        },
+        "restored": q.restore,
+        "output": restore_output,
     })))
 }
 
@@ -1423,12 +1820,52 @@ mod tests {
         let (_, _, v) = send(
             &app,
             req("GET", "/api/domains")
-                .header(header::COOKIE, cookie)
+                .header(header::COOKIE, cookie.clone())
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
         assert_eq!(v["mode"], "standalone");
+
+        let (status, _, sec) = send(
+            &app,
+            req("POST", "/api/stacks/security-check")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "compose_yml": "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"8080:80\"\n" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(sec["blockers"].as_array().unwrap().is_empty());
+        assert!(!sec["warnings"].as_array().unwrap().is_empty());
+        assert!(sec["hardened_yml"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1:8080:80"));
+
+        let (status, _, b) = send(
+            &app,
+            req("GET", "/api/backups")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(b.is_array());
+
+        let (status, _, _) = send(
+            &app,
+            req("GET", "/api/backups/wp/..%2Fx.tar.gz")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

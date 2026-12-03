@@ -95,9 +95,30 @@ pub async fn check_dns(domain: &str, force: bool) -> Result<Vec<IpAddr>> {
     Ok(addrs)
 }
 
+pub fn validate_basic_user(raw: &str) -> Result<String> {
+    let u = raw.trim();
+    let ok = !u.is_empty()
+        && u.len() <= 48
+        && u.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if !ok {
+        bail!("Tên đăng nhập khoá domain chỉ gồm chữ, số, '_', '.', '-' (1–48 ký tự)");
+    }
+    Ok(u.to_string())
+}
+
+pub fn hash_basic_password(password: &str) -> Result<String> {
+    if password.len() < 6 || password.len() > 128 {
+        bail!("Mật khẩu khoá domain phải từ 6 đến 128 ký tự");
+    }
+    let hashed = bcrypt::hash_with_result(password, 10)
+        .map_err(|e| anyhow!("không băm được mật khẩu: {e}"))?;
+    Ok(hashed.format_for_version(bcrypt::Version::TwoA))
+}
+
 /// Builds the full Caddy JSON config for all saved domains and pushes it to `/load`.
 pub async fn sync(admin_url: &str, db: &Db, docker: &DockerService) -> Result<()> {
-    let domains = db.list_domains()?;
+    let domains = db.list_domains_full()?;
     let mut routes: Vec<Value> = Vec::with_capacity(domains.len());
 
     for d in &domains {
@@ -111,7 +132,11 @@ pub async fn sync(admin_url: &str, db: &Db, docker: &DockerService) -> Result<()
                 continue;
             }
         };
-        routes.push(route_json(&d.domain, &upstream));
+        let auth = match (&d.basic_auth_user, &d.basic_auth_hash) {
+            (Some(u), Some(h)) => Some((u.as_str(), h.as_str())),
+            _ => None,
+        };
+        routes.push(route_json(&d.domain, &upstream, auth));
     }
 
     let payload = config_json(routes);
@@ -131,12 +156,46 @@ pub async fn sync(admin_url: &str, db: &Db, docker: &DockerService) -> Result<()
     Ok(())
 }
 
-pub fn route_json(domain: &str, upstream: &str) -> Value {
+pub fn route_json(domain: &str, upstream: &str, basic_auth: Option<(&str, &str)>) -> Value {
+    let mut handlers: Vec<Value> = vec![json!({
+        "handler": "headers",
+        "response": {
+            "deferred": true,
+            "delete": ["Server", "X-Powered-By"],
+            "set": {
+                "Referrer-Policy": ["strict-origin-when-cross-origin"],
+                "X-Content-Type-Options": ["nosniff"],
+                "X-Frame-Options": ["SAMEORIGIN"]
+            }
+        }
+    })];
+    if let Some((username, hash)) = basic_auth {
+        handlers.push(json!({
+            "handler": "authentication",
+            "providers": {
+                "http_basic": {
+                    "accounts": [{
+                        "username": username,
+                        "password": hash
+                    }],
+                    "hash": { "algorithm": "bcrypt" },
+                    "hash_cache": {}
+                }
+            }
+        }));
+    }
+    handlers.push(json!({
+        "handler": "reverse_proxy",
+        "upstreams": [{ "dial": upstream }]
+    }));
+
     json!({
         "match": [{ "host": [domain] }],
         "handle": [{
-            "handler": "reverse_proxy",
-            "upstreams": [{ "dial": upstream }]
+            "handler": "subroute",
+            "routes": [{
+                "handle": handlers
+            }]
         }],
         "terminal": true
     })
@@ -183,7 +242,31 @@ pub async fn add_domain(
         container_name: container.to_string(),
         container_port: port,
         created_at: crate::store::now_unix(),
+        basic_auth_user: None,
     })
+}
+
+pub async fn update_domain_auth(
+    admin_url: &str,
+    db: &Db,
+    docker: &DockerService,
+    raw_domain: &str,
+    auth: Option<(String, String)>,
+) -> Result<()> {
+    let domain = validate_domain(raw_domain)?;
+    let changed = match &auth {
+        Some((user, hash)) => {
+            db.set_domain_basic_auth(&domain, Some(user.as_str()), Some(hash.as_str()))?
+        }
+        None => db.set_domain_basic_auth(&domain, None, None)?,
+    };
+    if !changed {
+        bail!("Không tìm thấy domain '{domain}'");
+    }
+    if is_running(admin_url).await {
+        sync(admin_url, db, docker).await?;
+    }
+    Ok(())
 }
 
 pub async fn remove_domain(
@@ -226,11 +309,18 @@ mod tests {
 
     #[test]
     fn caddy_payload_shape() {
-        let cfg = config_json(vec![route_json("app.vn", "127.0.0.1:3000")]);
-        assert_eq!(
-            cfg["apps"]["http"]["servers"]["tinypanel"]["routes"][0]["handle"][0]["upstreams"][0]
-                ["dial"],
-            "127.0.0.1:3000"
-        );
+        let cfg = config_json(vec![route_json(
+            "app.vn",
+            "127.0.0.1:3000",
+            Some(("admin", "$2a$10$abc")),
+        )]);
+        let handle = &cfg["apps"]["http"]["servers"]["tinypanel"]["routes"][0]["handle"][0]
+            ["routes"][0]["handle"];
+        assert_eq!(handle[0]["handler"], "headers");
+        assert_eq!(handle[1]["handler"], "authentication");
+        assert_eq!(handle[2]["upstreams"][0]["dial"], "127.0.0.1:3000");
+
+        let h = hash_basic_password("secret123").unwrap();
+        assert!(h.starts_with("$2a$"));
     }
 }

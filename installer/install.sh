@@ -203,8 +203,9 @@ setup_firewall() {
         ufw allow 22/tcp >/dev/null 2>&1 || true
         ufw allow 80/tcp >/dev/null 2>&1 || true
         ufw allow 443/tcp >/dev/null 2>&1 || true
+        ufw route deny to 169.254.169.254 >/dev/null 2>&1 || true
         ufw --force enable >/dev/null 2>&1 || true
-        ok "Đã cấu hình UFW: chỉ mở port 22, 80, 443"
+        ok "Đã cấu hình UFW: chỉ mở port 22, 80, 443 + chặn Cloud Metadata SSRF"
     fi
 }
 

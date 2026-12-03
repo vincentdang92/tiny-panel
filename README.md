@@ -1,8 +1,11 @@
 # TinyPanel
 
-> Panel Docker siêu nhẹ cho VPS 1GB, dành cho cả người no-code / low-code. **Phiên bản v0.3.0 — giao diện Bento + Sidebar hiện đại, triển khai ứng dụng 1-click.**
+> Panel Docker siêu nhẹ cho VPS 1GB, dành cho cả người no-code / low-code. **Phiên bản v0.4.0 — Khiên Bảo Mật Container, Sao lưu 1-Click & Quản lý Stack trực quan.**
 
 - 🪶 Một file binary tĩnh ~5MB, **RAM ~5MB** khi chạy (bản release)
+- 🛡️ **Khiên Bảo Mật Container (0 MB RAM):** Toàn bộ 18 template siết `no-new-privileges`, `pids_limit`, `cap_drop: NET_RAW`, mạng DB `internal: true`; chặn Compose nguy hiểm (`privileged`, `docker.sock`, `/etc`…); Caddy tự thêm Security Headers & **Khoá mật khẩu ngoài cửa (Basic Auth)**; UFW chặn SSRF Cloud Metadata
+- 📦 **Sao lưu & Khôi phục 1-Click:** Đóng gói cấu hình + volume thành file `.tar.gz` stream trực tiếp (tải về máy / upload khôi phục) mà không tốn RAM rảnh
+- 🎛️ **Quản lý Stack không cần YAML:** Xem/chỉnh `.env` ẩn-hiện mật khẩu, đổi giới hạn RAM, **Cập nhật & Hoàn tác (Rollback)** 1-click
 - 🎨 **Giao diện Bento + Sidebar gọn gàng:** Biểu đồ hiệu năng đường cong mượt realtime, thông số VPS, thanh đo sức chứa RAM trước khi cài và tiến trình Deploy 3 bước trực quan
 - 🛍️ **Kho ứng dụng 1-Click (18+ app):** WordPress, Ghost, PHP + File Manager, n8n, Node-RED, NocoDB, Uptime Kuma, Vaultwarden, Umami, Stirling-PDF, FileBrowser, Memos, Gitea, Postgres/MariaDB/Mongo/Redis — tự sinh mật khẩu, giới hạn RAM, gắn Domain + SSL ngay lúc cài
 - 💬 **Trợ lý Chat (Approve-to-Run):** Gõ tiếng Việt hoặc tiếng Anh để cài web, khởi động lại container, dọn ổ đĩa, chẩn đoán lỗi — bạn bấm **Thực hiện** mới chạy, an toàn tuyệt đối

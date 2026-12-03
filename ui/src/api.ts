@@ -180,6 +180,7 @@ export interface DomainRecord {
   container_name: string;
   container_port: number;
   created_at: number;
+  basic_auth_user?: string | null;
 }
 
 export interface DomainsResponse {
@@ -250,10 +251,39 @@ export interface ActionResult {
   message: string;
 }
 
+export interface StackEnvItem {
+  key: string;
+  value: string;
+  secret: boolean;
+}
+
 export interface StackInfo {
   name: string;
   compose_yml: string;
   env_text: string;
+  env_items: StackEnvItem[];
+  mem_limit: string | null;
+  has_rollback: boolean;
+}
+
+export interface SecurityCheckResult {
+  blockers: string[];
+  warnings: string[];
+  hardened_yml: string;
+}
+
+export interface StackUpdateResult {
+  ok: boolean;
+  healthy: boolean;
+  can_rollback: boolean;
+  output: string;
+}
+
+export interface BackupRecord {
+  stack: string;
+  filename: string;
+  size_bytes: number;
+  created_at: number;
 }
 
 export class ApiErr extends Error {

@@ -60,6 +60,13 @@ pub const DEFS: &[TplDef] = &[
     image: mariadb:11
     restart: unless-stopped
     mem_limit: 256m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - db_net
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
       MYSQL_DATABASE: wordpress
@@ -71,6 +78,14 @@ pub const DEFS: &[TplDef] = &[
     image: wordpress:php8.3-apache
     restart: unless-stopped
     mem_limit: 256m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+      - db_net
     depends_on:
       - db
     ports:
@@ -83,6 +98,10 @@ pub const DEFS: &[TplDef] = &[
       WORDPRESS_CONFIG_EXTRA: "if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && $$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') { $$_SERVER['HTTPS'] = 'on'; }"
     volumes:
       - wp_html:/var/www/html
+networks:
+  app_net:
+  db_net:
+    internal: true
 volumes:
   wp_db:
   wp_html:
@@ -105,6 +124,11 @@ volumes:
     image: ghost:5-alpine
     restart: unless-stopped
     mem_limit: 384m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:2368"
     environment:
@@ -136,6 +160,11 @@ volumes:
     image: php:8.3-apache
     restart: unless-stopped
     mem_limit: 128m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:80"
     volumes:
@@ -144,6 +173,11 @@ volumes:
     image: filebrowser/filebrowser:latest
     restart: unless-stopped
     mem_limit: 64m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT2}}:80"
     environment:
@@ -173,6 +207,11 @@ volumes:
     image: nginx:alpine
     restart: unless-stopped
     mem_limit: 64m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:80"
 "#,
@@ -194,6 +233,11 @@ volumes:
     image: docker.n8n.io/n8nio/n8n:latest
     restart: unless-stopped
     mem_limit: 384m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:5678"
     environment:
@@ -224,6 +268,11 @@ volumes:
     image: nodered/node-red:latest
     restart: unless-stopped
     mem_limit: 256m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:1880"
     environment:
@@ -251,6 +300,11 @@ volumes:
     image: nocodb/nocodb:latest
     restart: unless-stopped
     mem_limit: 384m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:8080"
     volumes:
@@ -276,6 +330,11 @@ volumes:
     image: louislam/uptime-kuma:1
     restart: unless-stopped
     mem_limit: 192m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:3001"
     volumes:
@@ -290,8 +349,8 @@ volumes:
         name: "Vaultwarden",
         category: "tools",
         icon: "🔐",
-        desc_vi: "Két mật khẩu cá nhân (tương thích Bitwarden), rất nhẹ",
-        desc_en: "Personal password vault (Bitwarden compatible), very light",
+        desc_vi: "Két mật khẩu cá nhân (tương thích Bitwarden), nên tắt SIGNUPS_ALLOWED sau khi tạo tài khoản",
+        desc_en: "Personal password vault (Bitwarden compatible); set SIGNUPS_ALLOWED=false after signup",
         port: 80,
         service: "vaultwarden",
         ram: "64 MB",
@@ -301,17 +360,23 @@ volumes:
     image: vaultwarden/server:latest
     restart: unless-stopped
     mem_limit: 64m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:80"
     environment:
       DOMAIN: {{URL}}
-      SIGNUPS_ALLOWED: "true"
+      SIGNUPS_ALLOWED: ${SIGNUPS_ALLOWED}
+      ADMIN_TOKEN: ${ADMIN_TOKEN}
     volumes:
       - vw_data:/data
 volumes:
   vw_data:
 "#,
-        env: "",
+        env: "SIGNUPS_ALLOWED=true\nADMIN_TOKEN={{PW1}}\n",
     },
     TplDef {
         id: "umami",
@@ -330,6 +395,13 @@ volumes:
     image: postgres:16-alpine
     restart: unless-stopped
     mem_limit: 192m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - db_net
     environment:
       POSTGRES_DB: umami
       POSTGRES_USER: umami
@@ -345,6 +417,14 @@ volumes:
     image: ghcr.io/umami-software/umami:postgresql-latest
     restart: unless-stopped
     mem_limit: 384m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app_net
+      - db_net
     depends_on:
       db:
         condition: service_healthy
@@ -354,6 +434,10 @@ volumes:
       DATABASE_URL: postgresql://umami:${DB_PASSWORD}@db:5432/umami
       DATABASE_TYPE: postgresql
       APP_SECRET: ${APP_SECRET}
+networks:
+  app_net:
+  db_net:
+    internal: true
 volumes:
   umami_db:
 "#,
@@ -375,6 +459,11 @@ volumes:
     image: stirlingtools/stirling-pdf:latest-ultra-lite
     restart: unless-stopped
     mem_limit: 512m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:8080"
     environment:
@@ -399,6 +488,11 @@ volumes:
     image: filebrowser/filebrowser:latest
     restart: unless-stopped
     mem_limit: 64m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:80"
     environment:
@@ -428,6 +522,11 @@ volumes:
     image: neosmemo/memos:stable
     restart: unless-stopped
     mem_limit: 128m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:5230"
     volumes:
@@ -453,6 +552,11 @@ volumes:
     image: gitea/gitea:1
     restart: unless-stopped
     mem_limit: 256m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:3000"
     environment:
@@ -482,6 +586,11 @@ volumes:
     image: postgres:16-alpine
     restart: unless-stopped
     mem_limit: 256m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:5432"
     environment:
@@ -509,6 +618,11 @@ volumes:
     image: mariadb:11
     restart: unless-stopped
     mem_limit: 256m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:3306"
     environment:
@@ -536,6 +650,11 @@ volumes:
     image: mongo:7
     restart: unless-stopped
     mem_limit: 384m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:27017"
     environment:
@@ -564,6 +683,11 @@ volumes:
     image: redis:7-alpine
     restart: unless-stopped
     mem_limit: 128m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:6379"
     volumes:
@@ -667,11 +791,117 @@ pub fn templates() -> Vec<AppTemplate> {
         .collect()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackEnvItem {
+    pub key: String,
+    pub value: String,
+    #[serde(default)]
+    pub secret: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StackInfo {
     pub name: String,
     pub compose_yml: String,
     pub env_text: String,
+    pub env_items: Vec<StackEnvItem>,
+    pub mem_limit: Option<String>,
+    pub has_rollback: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StackUpdateResult {
+    pub ok: bool,
+    pub healthy: bool,
+    pub can_rollback: bool,
+    pub output: String,
+}
+
+pub fn parse_env_items(env_text: &str) -> Vec<StackEnvItem> {
+    let mut items = Vec::new();
+    for line in env_text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            let secret = tiny_core::redact::is_sensitive_key(&key);
+            items.push(StackEnvItem {
+                key,
+                value: val,
+                secret,
+            });
+        }
+    }
+    items
+}
+
+pub fn extract_first_mem_limit(compose_yml: &str) -> Option<String> {
+    for line in compose_yml.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("mem_limit:") {
+            let v = rest.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn validate_env_key(key: &str) -> Result<String> {
+    let k = key.trim();
+    let mut chars = k.chars();
+    let ok = !k.is_empty()
+        && k.len() <= 64
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ok {
+        bail!("Tên biến '{k}' không hợp lệ (chỉ dùng A-Z, 0-9, _)");
+    }
+    Ok(k.to_string())
+}
+
+pub fn validate_mem_limit(raw: &str) -> Result<String> {
+    let m = raw.trim().to_ascii_lowercase();
+    let ok = m.len() >= 2
+        && m.len() <= 6
+        && (m.ends_with('m') || m.ends_with('g'))
+        && m[..m.len() - 1].chars().all(|c| c.is_ascii_digit())
+        && !m.starts_with('0');
+    if !ok {
+        bail!("Giới hạn RAM không hợp lệ (vd: 256m, 512m, 1g)");
+    }
+    Ok(m)
+}
+
+fn rewrite_mem_limit(compose_yml: &str, mem: &str) -> String {
+    let mut out = Vec::new();
+    let mut found = false;
+    for line in compose_yml.lines() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_lowercase().starts_with("mem_limit:") {
+            let indent: String = line.chars().take_while(|c| *c == ' ').collect();
+            out.push(format!("{indent}mem_limit: {mem}"));
+            found = true;
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    let joined = out.join("\n");
+    let mut res = if compose_yml.ends_with('\n') {
+        format!("{joined}\n")
+    } else {
+        joined
+    };
+    if !found {
+        res = tiny_core::compose::harden_compose(&res);
+    }
+    res
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -713,6 +943,57 @@ fn stack_dir(data_dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
+pub fn stack_dir_for(data_dir: &Path, name: &str) -> Result<PathBuf> {
+    stack_dir(data_dir, name)
+}
+
+fn pin_compose_images(
+    compose_yml: &str,
+    digests: &std::collections::HashMap<String, String>,
+) -> String {
+    if digests.is_empty() {
+        return compose_yml.to_string();
+    }
+    let mut out = Vec::new();
+    for line in compose_yml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("image:") {
+            let raw_img = rest.trim().trim_matches('"').trim_matches('\'');
+            if let Some(pinned) = digests.get(raw_img) {
+                let indent: String = line.chars().take_while(|c| *c == ' ').collect();
+                out.push(format!("{indent}image: {pinned}"));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    let mut joined = out.join("\n");
+    if compose_yml.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn snapshot_prev(dir: &Path, digests: Option<&std::collections::HashMap<String, String>>) {
+    let compose_path = dir.join("compose.yml");
+    if !compose_path.is_file() {
+        return;
+    }
+    if let Ok(cur) = std::fs::read_to_string(&compose_path) {
+        let pinned = match digests {
+            Some(d) => pin_compose_images(&cur, d),
+            None => cur,
+        };
+        let _ = std::fs::write(dir.join("compose.prev.yml"), pinned);
+    }
+    let env_path = dir.join(".env");
+    if let Ok(cur_env) = std::fs::read_to_string(&env_path) {
+        let prev_env = dir.join(".env.prev");
+        let _ = std::fs::write(&prev_env, cur_env);
+        set_mode(&prev_env, 0o600).ok();
+    }
+}
+
 pub fn stack_exists(data_dir: &Path, name: &str) -> bool {
     stack_dir(data_dir, name)
         .map(|d| d.join("compose.yml").exists())
@@ -734,10 +1015,16 @@ pub fn list_stacks(data_dir: &Path) -> Result<Vec<StackInfo>> {
         }
         let compose_yml = std::fs::read_to_string(&compose_path).unwrap_or_default();
         let env_text = std::fs::read_to_string(entry.path().join(".env")).unwrap_or_default();
+        let env_items = parse_env_items(&env_text);
+        let mem_limit = extract_first_mem_limit(&compose_yml);
+        let has_rollback = entry.path().join("compose.prev.yml").is_file();
         out.push(StackInfo {
             name,
             compose_yml,
             env_text,
+            env_items,
+            mem_limit,
+            has_rollback,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -752,10 +1039,18 @@ pub async fn deploy_stack(data_dir: &Path, req: DeployStackRequest) -> Result<St
     if req.env_text.len() > MAX_ENV_BYTES {
         bail!("Nội dung .env quá lớn");
     }
+    let sec = tiny_core::compose::inspect_compose_security(&req.compose_yml);
+    if !sec.blockers.is_empty() {
+        bail!(
+            "Chặn cấu hình không an toàn:\n- {}",
+            sec.blockers.join("\n- ")
+        );
+    }
 
     let dir = stack_dir(data_dir, &name)?;
     std::fs::create_dir_all(&dir)?;
     set_mode(&dir, 0o700).ok();
+    snapshot_prev(&dir, None);
 
     let compose_path = dir.join("compose.yml");
     let env_path = dir.join(".env");
@@ -789,6 +1084,183 @@ pub async fn deploy_stack(data_dir: &Path, req: DeployStackRequest) -> Result<St
 
     if !out.status.success() {
         return Err(anyhow!("Deploy stack '{name}' thất bại:\n{combined}"));
+    }
+    Ok(combined)
+}
+
+pub async fn update_stack_config(
+    data_dir: &Path,
+    name: &str,
+    env_items: Vec<StackEnvItem>,
+    mem_limit: Option<String>,
+) -> Result<String> {
+    let name = validate_stack_name(name)?;
+    let dir = stack_dir(data_dir, &name)?;
+    let compose_path = dir.join("compose.yml");
+    if !compose_path.is_file() {
+        bail!("Không tìm thấy stack '{name}'");
+    }
+    let mut compose_yml = std::fs::read_to_string(&compose_path)?;
+    if let Some(m) = mem_limit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let valid_m = validate_mem_limit(m)?;
+        compose_yml = rewrite_mem_limit(&compose_yml, &valid_m);
+    }
+
+    let mut env_lines = Vec::with_capacity(env_items.len());
+    for item in env_items {
+        let key = validate_env_key(&item.key)?;
+        if item.value.contains('\n') || item.value.contains('\r') {
+            bail!("Giá trị của biến '{key}' không được chứa ký tự xuống dòng");
+        }
+        env_lines.push(format!("{key}={}", item.value));
+    }
+    let mut env_text = env_lines.join("\n");
+    if !env_text.is_empty() {
+        env_text.push('\n');
+    }
+
+    deploy_stack(
+        data_dir,
+        DeployStackRequest {
+            name,
+            compose_yml,
+            env_text,
+        },
+    )
+    .await
+}
+
+pub async fn pull_and_update_stack(
+    data_dir: &Path,
+    docker: &DockerService,
+    name: &str,
+) -> Result<StackUpdateResult> {
+    let name = validate_stack_name(name)?;
+    let dir = stack_dir(data_dir, &name)?;
+    if !dir.join("compose.yml").is_file() {
+        bail!("Không tìm thấy stack '{name}'");
+    }
+    let digests = docker.stack_image_digests(&name).await;
+    snapshot_prev(&dir, Some(&digests));
+
+    let pull = Command::new("docker")
+        .args(["compose", "-f", "compose.yml", "-p", &name, "pull"])
+        .current_dir(&dir)
+        .output()
+        .await
+        .context("không chạy được `docker compose pull`")?;
+    let pull_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&pull.stdout),
+        String::from_utf8_lossy(&pull.stderr)
+    );
+    if !pull.status.success() {
+        return Err(anyhow!("Pull image mới thất bại:\n{}", pull_out.trim()));
+    }
+
+    let up = Command::new("docker")
+        .args([
+            "compose",
+            "-f",
+            "compose.yml",
+            "-p",
+            &name,
+            "up",
+            "-d",
+            "--remove-orphans",
+        ])
+        .current_dir(&dir)
+        .output()
+        .await
+        .context("không chạy được `docker compose up`")?;
+    let up_out = format!(
+        "{pull_out}\n{}\n{}",
+        String::from_utf8_lossy(&up.stdout),
+        String::from_utf8_lossy(&up.stderr)
+    )
+    .trim()
+    .to_string();
+    if !up.status.success() {
+        return Err(anyhow!("Khởi động bản mới thất bại:\n{up_out}"));
+    }
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let healthy = docker
+        .list(false)
+        .await
+        .map(|list| {
+            let mut count = 0usize;
+            let mut ok = true;
+            for c in list {
+                if c.compose_project.as_deref() == Some(name.as_str()) {
+                    count += 1;
+                    if !c.is_running() {
+                        ok = false;
+                    }
+                }
+            }
+            count > 0 && ok
+        })
+        .unwrap_or(false);
+
+    Ok(StackUpdateResult {
+        ok: true,
+        healthy,
+        can_rollback: dir.join("compose.prev.yml").is_file(),
+        output: up_out,
+    })
+}
+
+pub async fn rollback_stack(data_dir: &Path, name: &str) -> Result<String> {
+    let name = validate_stack_name(name)?;
+    let dir = stack_dir(data_dir, &name)?;
+    let prev_compose = dir.join("compose.prev.yml");
+    if !prev_compose.is_file() {
+        bail!("Stack '{name}' chưa có bản trước đó để hoàn tác");
+    }
+    let compose_yml = std::fs::read_to_string(&prev_compose)?;
+    let sec = tiny_core::compose::inspect_compose_security(&compose_yml);
+    if !sec.blockers.is_empty() {
+        bail!("Bản cũ chứa cấu hình bị chặn");
+    }
+    std::fs::write(dir.join("compose.yml"), &compose_yml)?;
+    let prev_env = dir.join(".env.prev");
+    if prev_env.is_file() {
+        if let Ok(env_text) = std::fs::read_to_string(&prev_env) {
+            let env_path = dir.join(".env");
+            std::fs::write(&env_path, env_text)?;
+            set_mode(&env_path, 0o600).ok();
+        }
+    }
+
+    let out = Command::new("docker")
+        .args([
+            "compose",
+            "-f",
+            "compose.yml",
+            "-p",
+            &name,
+            "up",
+            "-d",
+            "--remove-orphans",
+        ])
+        .current_dir(&dir)
+        .output()
+        .await
+        .context("không chạy được `docker compose up` khi hoàn tác")?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+    if !out.status.success() {
+        return Err(anyhow!("Hoàn tác stack '{name}' thất bại:\n{combined}"));
     }
     Ok(combined)
 }
@@ -1001,6 +1473,12 @@ mod tests {
                 d.service
             );
             assert!(compose.contains("mem_limit"), "{} must cap RAM", d.id);
+            let rep = tiny_core::compose::inspect_compose_security(&compose);
+            assert!(
+                rep.blockers.is_empty() && rep.warnings.is_empty(),
+                "{} security check failed: {rep:?}",
+                d.id
+            );
             assert_eq!(d.web, !(d.category == "database"), "{}", d.id);
             assert!(validate_stack_name(d.id).is_ok(), "{}", d.id);
         }

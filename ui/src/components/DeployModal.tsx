@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
-import { FileCode2, Layers, Rocket, Terminal, X } from "lucide-preact";
-import { api, ApiErr, type AppTemplate, type StackInfo } from "../api";
+import { AlertTriangle, FileCode2, Layers, Rocket, ShieldAlert, ShieldCheck, Terminal, X } from "lucide-preact";
+import { api, ApiErr, type AppTemplate, type SecurityCheckResult, type StackInfo } from "../api";
 import { useT } from "../i18n";
 import { AppIcon } from "./AppIcon";
 import { useUi } from "./UiKit";
@@ -27,10 +27,27 @@ export function DeployModal({ initialStack, initialTemplate, onClose, onDeployed
   const [runCmd, setRunCmd] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [sec, setSec] = useState<SecurityCheckResult | null>(null);
 
   useEffect(() => {
     api<AppTemplate[]>("/api/templates").then(setTemplates).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (tab !== "compose" || !composeYml.trim()) {
+      setSec(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      api<SecurityCheckResult>("/api/stacks/security-check", {
+        method: "POST",
+        body: JSON.stringify({ compose_yml: composeYml }),
+      })
+        .then(setSec)
+        .catch(() => {});
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [tab, composeYml]);
 
   function pickTemplate(tpl: AppTemplate) {
     setName(tpl.id);
@@ -198,6 +215,48 @@ export function DeployModal({ initialStack, initialTemplate, onClose, onDeployed
                   class="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
                 />
               </div>
+
+              {sec && sec.blockers.length > 0 && (
+                <div class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 space-y-1.5 text-xs text-rose-200">
+                  <div class="font-semibold flex items-center gap-1.5 text-rose-300">
+                    <ShieldAlert size={14} /> {t.secBlockerTitle}
+                  </div>
+                  <ul class="list-disc list-inside space-y-0.5 text-[11px]">
+                    {sec.blockers.map((b) => (
+                      <li key={b}>{b}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {sec && sec.blockers.length === 0 && sec.warnings.length > 0 && (
+                <div class="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-2 text-xs text-amber-200">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-semibold flex items-center gap-1.5 text-amber-300">
+                      <AlertTriangle size={14} /> {t.secWarningTitle}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setComposeYml(sec.hardened_yml)}
+                      class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 text-[11px] font-medium cursor-pointer"
+                    >
+                      🛡 {t.autoHardenBtn}
+                    </button>
+                  </div>
+                  <ul class="list-disc list-inside space-y-0.5 text-[11px]">
+                    {sec.warnings.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {sec && sec.blockers.length === 0 && sec.warnings.length === 0 && (
+                <div class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300 flex items-center gap-1.5">
+                  <ShieldCheck size={14} /> {t.secCleanBadge}
+                </div>
+              )}
+
               <div class="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -208,7 +267,7 @@ export function DeployModal({ initialStack, initialTemplate, onClose, onDeployed
                 </button>
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={busy || Boolean(sec && sec.blockers.length > 0)}
                   class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
                 >
                   <Rocket size={14} />

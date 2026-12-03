@@ -46,7 +46,13 @@ pub struct AppState {
     pub allowed_hosts: Arc<Vec<String>>,
     pub data_dir: Arc<PathBuf>,
     pub secure_cookie: bool,
-    pub mode: Arc<String>,
+    pub mode: Arc<std::sync::RwLock<String>>,
+}
+
+impl AppState {
+    pub fn current_mode(&self) -> String {
+        self.mode.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
 pub struct ServeOptions {
@@ -138,6 +144,7 @@ pub fn router(state: AppState) -> Router {
             get(get_alerts_settings).put(put_alerts_settings),
         )
         .route("/api/settings/alerts/test", post(test_alerts_settings))
+        .route("/api/settings/mode", axum::routing::put(put_mode_setting))
         .route("/api/alerts", get(list_alerts))
         .route("/api/clean/preview", get(clean_preview))
         .route("/api/clean/run", post(clean_run))
@@ -395,7 +402,7 @@ async fn host_info(State(st): State<AppState>) -> Json<Value> {
         "kernel": System::kernel_version(),
         "cpu_count": st.metrics.latest().map(|s| s.cpu_count),
         "version": tiny_core::VERSION,
-        "mode": st.mode.as_str(),
+        "mode": st.current_mode(),
     }))
 }
 
@@ -665,13 +672,9 @@ async fn clean_run(
 
 async fn list_domains(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
     let domains: Vec<DomainRecord> = st.db.list_domains()?;
-    let caddy_running = if st.mode.as_str() == "standalone" {
-        caddy::is_running(caddy::DEFAULT_ADMIN_URL).await
-    } else {
-        false
-    };
+    let caddy_running = caddy::is_running(caddy::DEFAULT_ADMIN_URL).await;
     Ok(Json(json!({
-        "mode": st.mode.as_str(),
+        "mode": st.current_mode(),
         "caddy_running": caddy_running,
         "domains": domains,
     })))
@@ -690,7 +693,7 @@ async fn add_domain(
     State(st): State<AppState>,
     Json(body): Json<AddDomainRequest>,
 ) -> Result<Json<DomainRecord>, ApiError> {
-    if st.mode.as_str() != "standalone" {
+    if st.current_mode() != "standalone" {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Chức năng Domain/SSL chỉ khả dụng ở chế độ Standalone",
@@ -720,7 +723,7 @@ async fn delete_domain(
     State(st): State<AppState>,
     Path(domain): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if st.mode.as_str() != "standalone" {
+    if st.current_mode() != "standalone" {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Chức năng Domain/SSL chỉ khả dụng ở chế độ Standalone",
@@ -734,6 +737,39 @@ async fn delete_domain(
             .audit_best_effort(&current_actor(&st), "domain_removed", Some(&domain), None);
     }
     Ok(Json(json!({ "ok": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ModeUpdateRequest {
+    mode: String,
+}
+
+async fn put_mode_setting(
+    State(st): State<AppState>,
+    Json(body): Json<ModeUpdateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let next = body.mode.trim().to_ascii_lowercase();
+    if next != "standalone" && next != "sidecar" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Chế độ chỉ nhận 'standalone' hoặc 'sidecar'",
+        ));
+    }
+    st.db.set_setting(commands::MODE_SETTING_KEY, &next)?;
+    *st.mode.write().unwrap_or_else(|p| p.into_inner()) = next.clone();
+    let caddy_running = caddy::is_running(caddy::DEFAULT_ADMIN_URL).await;
+    if next == "standalone" && caddy_running {
+        if let Err(e) = caddy::sync(caddy::DEFAULT_ADMIN_URL, &st.db, &st.docker).await {
+            tracing::warn!(error = %e, "chưa đồng bộ được Caddy sau khi bật standalone");
+        }
+    }
+    st.db
+        .audit_best_effort(&current_actor(&st), "mode_changed", Some(&next), None);
+    Ok(Json(json!({
+        "ok": true,
+        "mode": next,
+        "caddy_running": caddy_running,
+    })))
 }
 
 // ---- stacks & templates ----
@@ -790,7 +826,8 @@ async fn quick_deploy(
     Json(body): Json<stacks::QuickDeployRequest>,
 ) -> Result<Json<stacks::QuickDeployResult>, ApiError> {
     let template = body.template.clone();
-    let res = stacks::quick_deploy(&st.db, &st.docker, &st.data_dir, &st.mode, body)
+    let mode = st.current_mode();
+    let res = stacks::quick_deploy(&st.db, &st.docker, &st.data_dir, &mode, body)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     st.db.audit_best_effort(
@@ -804,12 +841,12 @@ async fn quick_deploy(
 
 // ---- assistant (chat + approve-to-run) ----
 
-fn assistant_env(st: &AppState) -> assistant::Env<'_> {
+fn assistant_env<'a>(st: &'a AppState, mode: &'a str) -> assistant::Env<'a> {
     assistant::Env {
         db: &st.db,
         docker: &st.docker,
         data_dir: st.data_dir.as_path(),
-        mode: st.mode.as_str(),
+        mode,
         metrics: st.metrics.as_ref(),
     }
 }
@@ -831,9 +868,15 @@ async fn chat(
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "Tin nhắn trống"));
     }
     let lang = assistant::norm_lang(body.lang.as_deref());
-    let reply = assistant::chat(&assistant_env(&st), lang, &body.history, &body.message)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mode = st.current_mode();
+    let reply = assistant::chat(
+        &assistant_env(&st, &mode),
+        lang,
+        &body.history,
+        &body.message,
+    )
+    .await
+    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(reply))
 }
 
@@ -855,7 +898,8 @@ async fn chat_execute(
         ));
     }
     let lang = assistant::norm_lang(body.lang.as_deref());
-    let env = assistant_env(&st);
+    let mode = st.current_mode();
+    let env = assistant_env(&st, &mode);
     let actor = current_actor(&st);
     let mut results: Vec<ActionResult> = Vec::new();
 
@@ -943,7 +987,8 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
         Ok(()) => tracing::info!("đã kết nối Docker"),
         Err(e) => tracing::warn!(error = %e, "Docker chưa sẵn sàng, các API container sẽ trả 503"),
     }
-    if opts.mode == "standalone" {
+    let initial_mode = commands::effective_mode(&db, &opts.mode);
+    if initial_mode == "standalone" {
         let db_c = db.clone();
         let dk_c = docker.clone();
         tokio::spawn(async move {
@@ -964,7 +1009,7 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
         allowed_hosts: Arc::new(allowed_hosts(bind, opts.allow_hosts)),
         data_dir: Arc::new(opts.data_dir),
         secure_cookie: opts.secure_cookie,
-        mode: Arc::new(opts.mode),
+        mode: Arc::new(std::sync::RwLock::new(initial_mode)),
     };
 
     let listener = tokio::net::TcpListener::bind(bind)
@@ -1005,7 +1050,7 @@ mod tests {
             allowed_hosts: Arc::new(allowed_hosts("127.0.0.1:7878".parse().unwrap(), vec![])),
             data_dir: Arc::new(std::env::temp_dir()),
             secure_cookie: false,
-            mode: Arc::new("sidecar".to_string()),
+            mode: Arc::new(std::sync::RwLock::new("sidecar".to_string())),
         }
     }
 
@@ -1335,6 +1380,55 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["results"][0]["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn mode_can_be_switched_via_api() {
+        let app = router(test_state());
+        let cookie = login(&app).await;
+
+        let (_, _, v) = send(
+            &app,
+            req("GET", "/api/host")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v["mode"], "sidecar");
+
+        let (status, _, _) = send(
+            &app,
+            req("PUT", "/api/settings/mode")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "mode": "invalid" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, v) = send(
+            &app,
+            req("PUT", "/api/settings/mode")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "mode": "standalone" }).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["mode"], "standalone");
+
+        let (_, _, v) = send(
+            &app,
+            req("GET", "/api/domains")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(v["mode"], "standalone");
     }
 
     #[test]

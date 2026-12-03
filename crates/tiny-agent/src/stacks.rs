@@ -214,6 +214,10 @@ volumes:
       - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:80"
+    volumes:
+      - nginx_html:/usr/share/nginx/html
+volumes:
+  nginx_html:
 "#,
         env: "",
     },
@@ -468,6 +472,10 @@ volumes:
       - "127.0.0.1:{{PORT}}:8080"
     environment:
       - DOCKER_ENABLE_SECURITY=false
+    volumes:
+      - pdf_configs:/configs
+volumes:
+  pdf_configs:
 "#,
         env: "",
     },
@@ -690,6 +698,7 @@ volumes:
       - no-new-privileges:true
     ports:
       - "127.0.0.1:{{PORT}}:6379"
+    command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
 volumes:
@@ -1475,7 +1484,7 @@ mod tests {
             assert!(compose.contains("mem_limit"), "{} must cap RAM", d.id);
             let rep = tiny_core::compose::inspect_compose_security(&compose);
             assert!(
-                rep.blockers.is_empty() && rep.warnings.is_empty(),
+                rep.blockers.is_empty() && rep.warnings.is_empty() && !rep.stateless,
                 "{} security check failed: {rep:?}",
                 d.id
             );

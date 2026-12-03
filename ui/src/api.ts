@@ -51,6 +51,15 @@ export interface ContainerView {
   ports: string[];
   compose_project: string | null;
   mem_usage: number | null;
+  mount_count: number;
+}
+
+export interface MountView {
+  kind: string;
+  name: string | null;
+  source: string;
+  destination: string;
+  rw: boolean;
 }
 
 export interface EnvVar {
@@ -75,6 +84,7 @@ export interface ContainerDetail {
   env: EnvVar[];
   ports: string[];
   networks: string[];
+  mounts: MountView[];
 }
 
 export interface LogLine {
@@ -269,7 +279,9 @@ export interface StackInfo {
 export interface SecurityCheckResult {
   blockers: string[];
   warnings: string[];
+  stateless: boolean;
   hardened_yml: string;
+  with_volume_yml: string;
 }
 
 export interface StackUpdateResult {

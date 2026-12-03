@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  AlertTriangle,
   Archive,
   ArrowLeft,
+  Copy,
   Download,
   ExternalLink,
+  HardDrive,
   Play,
   Plus,
   RefreshCw,
@@ -62,6 +65,7 @@ export function Containers({
   const [showDeploy, setShowDeploy] = useState(false);
   const [editStack, setEditStack] = useState<StackInfo | null>(null);
   const [manageStack, setManageStack] = useState<StackInfo | null>(null);
+  const [detailTab, setDetailTab] = useState<"logs" | "info" | "doctor">("logs");
   const [stacks, setStacks] = useState<StackInfo[]>([]);
 
   const loadStacks = () => {
@@ -127,7 +131,11 @@ export function Containers({
     return (
       <ContainerDetailView
         id={selectedId}
-        onBack={() => onSelect(null)}
+        initialTab={detailTab}
+        onBack={() => {
+          setDetailTab("logs");
+          onSelect(null);
+        }}
         onRefresh={onRefresh}
         onOpenAiSettings={onOpenAiSettings}
       />
@@ -239,20 +247,46 @@ export function Containers({
                       </button>
                     </td>
                     <td class="py-3 px-3">
-                      <span
-                        class={`inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full border ${badge.cls}`}
-                      >
+                      <div class="flex flex-wrap items-center gap-1.5">
                         <span
-                          class={`h-1.5 w-1.5 rounded-full ${
-                            c.state === "running"
-                              ? "bg-emerald-400"
-                              : c.state === "dead"
-                                ? "bg-rose-400"
-                                : "bg-zinc-400"
+                          class={`inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full border ${badge.cls}`}
+                        >
+                          <span
+                            class={`h-1.5 w-1.5 rounded-full ${
+                              c.state === "running"
+                                ? "bg-emerald-400"
+                                : c.state === "dead"
+                                  ? "bg-rose-400"
+                                  : "bg-zinc-400"
+                            }`}
+                          />
+                          {badge.label}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDetailTab("info");
+                            onSelect(c.id);
+                          }}
+                          class={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-md border cursor-pointer transition ${
+                            c.mount_count > 0
+                              ? "border-sky-500/25 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+                              : "border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
                           }`}
-                        />
-                        {badge.label}
-                      </span>
+                        >
+                          {c.mount_count > 0 ? (
+                            <>
+                              <HardDrive size={10} />
+                              {t.persistentBadge} ({c.mount_count})
+                            </>
+                          ) : (
+                            <>
+                              <AlertTriangle size={10} />
+                              {t.statelessBadge}
+                            </>
+                          )}
+                        </button>
+                      </div>
                       <div class="text-[11px] text-zinc-500 mt-0.5">{c.status}</div>
                     </td>
                     <td class="py-3 px-3 text-right font-mono text-xs text-zinc-300 tabular-nums">
@@ -436,11 +470,13 @@ export function Containers({
 
 function ContainerDetailView({
   id,
+  initialTab = "logs",
   onBack,
   onRefresh,
   onOpenAiSettings,
 }: {
   id: string;
+  initialTab?: "logs" | "info" | "doctor";
   onBack: () => void;
   onRefresh: () => void;
   onOpenAiSettings: () => void;
@@ -448,7 +484,7 @@ function ContainerDetailView({
   const { lang, t } = useT();
   const ui = useUi();
   const [detail, setDetail] = useState<ContainerDetail | null>(null);
-  const [tab, setTab] = useState<"logs" | "info" | "doctor">("logs");
+  const [tab, setTab] = useState<"logs" | "info" | "doctor">(initialTab);
   const [lines, setLines] = useState<LogLine[]>([]);
   const [streamFilter, setStreamFilter] = useState<"all" | "stderr" | "stdout">("all");
   const [logSearch, setLogSearch] = useState("");
@@ -705,7 +741,82 @@ function ContainerDetailView({
         <DoctorPanel id={id} lang={lang} onOpenAiSettings={onOpenAiSettings} />
       ) : (
         detail && (
-          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div class="space-y-4">
+            <div class="tp-card p-4 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold text-zinc-100 flex items-center gap-2">
+                  <HardDrive size={15} class="text-sky-400" />
+                  {t.storageTitle}
+                </h3>
+                <span
+                  class={`text-[11px] px-2 py-0.5 rounded-full border ${
+                    detail.mounts.length > 0
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                      : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                  }`}
+                >
+                  {detail.mounts.length > 0
+                    ? `${t.persistentBadge} (${detail.mounts.length})`
+                    : t.statelessBadge}
+                </span>
+              </div>
+
+              {detail.mounts.length === 0 ? (
+                <div class="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200 flex items-start gap-2">
+                  <AlertTriangle size={15} class="shrink-0 mt-0.5 text-amber-400" />
+                  <span>{t.storageStatelessWarn}</span>
+                </div>
+              ) : (
+                <>
+                  <div class="rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3 py-2 text-xs text-emerald-200">
+                    {t.storageSafeNote}
+                  </div>
+                  <div class="overflow-x-auto">
+                    <table class="w-full text-left text-xs">
+                      <thead class="border-b border-zinc-800 text-zinc-400">
+                        <tr>
+                          <th class="py-2 pr-3 font-medium">Type</th>
+                          <th class="py-2 px-3 font-medium">{t.colContainerPath}</th>
+                          <th class="py-2 pl-3 font-medium">{t.colHostPath}</th>
+                        </tr>
+                      </thead>
+                      <tbody class="divide-y divide-zinc-800/60 font-mono">
+                        {detail.mounts.map((m, idx) => (
+                          <tr key={idx}>
+                            <td class="py-2 pr-3 whitespace-nowrap">
+                              <span class="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] text-zinc-300 uppercase">
+                                {m.kind}
+                              </span>{" "}
+                              <span class="text-[10px] text-zinc-500">{m.rw ? "RW" : "RO"}</span>
+                            </td>
+                            <td class="py-2 px-3 text-emerald-300 break-all">{m.destination}</td>
+                            <td class="py-2 pl-3 text-zinc-300 break-all">
+                              <div class="flex items-center justify-between gap-2">
+                                <span>{m.source}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(m.source).then(
+                                      () => ui.toast("info", "Copied"),
+                                      () => {}
+                                    );
+                                  }}
+                                  class="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 shrink-0 cursor-pointer"
+                                >
+                                  <Copy size={12} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div class="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 space-y-2 text-xs">
               <h3 class="text-sm font-semibold text-zinc-200 mb-2">{t.detailTitle}</h3>
               {(
@@ -747,6 +858,7 @@ function ContainerDetailView({
                   ))
                 )}
               </div>
+            </div>
             </div>
           </div>
         )

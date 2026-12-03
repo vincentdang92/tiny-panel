@@ -927,10 +927,13 @@ struct SecurityCheckRequest {
 async fn check_stack_security(Json(body): Json<SecurityCheckRequest>) -> Json<Value> {
     let report = tiny_core::compose::inspect_compose_security(&body.compose_yml);
     let hardened_yml = tiny_core::compose::harden_compose(&body.compose_yml);
+    let with_volume_yml = tiny_core::compose::attach_default_volume(&body.compose_yml);
     Json(json!({
         "blockers": report.blockers,
         "warnings": report.warnings,
+        "stateless": report.stateless,
         "hardened_yml": hardened_yml,
+        "with_volume_yml": with_volume_yml,
     }))
 }
 

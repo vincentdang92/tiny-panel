@@ -776,6 +776,7 @@ mod tests {
             ports: vec![],
             compose_project: None,
             mem_usage: None,
+            mount_count: 0,
         }
     }
 

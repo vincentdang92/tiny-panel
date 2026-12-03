@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { AlertTriangle, FileCode2, Layers, Rocket, ShieldAlert, ShieldCheck, Terminal, X } from "lucide-preact";
+import { AlertTriangle, FileCode2, HardDrive, Layers, Rocket, ShieldAlert, ShieldCheck, Terminal, X } from "lucide-preact";
 import { api, ApiErr, type AppTemplate, type SecurityCheckResult, type StackInfo } from "../api";
 import { useT } from "../i18n";
 import { AppIcon } from "./AppIcon";
@@ -254,6 +254,26 @@ export function DeployModal({ initialStack, initialTemplate, onClose, onDeployed
               {sec && sec.blockers.length === 0 && sec.warnings.length === 0 && (
                 <div class="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300 flex items-center gap-1.5">
                   <ShieldCheck size={14} /> {t.secCleanBadge}
+                </div>
+              )}
+
+              {sec && sec.blockers.length === 0 && sec.stateless && (
+                <div class="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-1.5 text-xs text-amber-200">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-semibold flex items-center gap-1.5 text-amber-300">
+                      <HardDrive size={14} /> {t.statelessComposeTitle}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setComposeYml(sec.with_volume_yml)}
+                      class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 text-[11px] font-medium cursor-pointer"
+                    >
+                      💾 {t.attachVolumeBtn}
+                    </button>
+                  </div>
+                  <p class="text-[11px] text-amber-200/90 leading-relaxed">
+                    {t.statelessComposeDesc}
+                  </p>
                 </div>
               )}
 

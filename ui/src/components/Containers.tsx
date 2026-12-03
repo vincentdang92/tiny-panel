@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ArrowLeft,
   Download,
+  ExternalLink,
   Play,
   Plus,
   RefreshCw,
@@ -20,10 +21,11 @@ import {
   type ContainerView,
   type DiagnosePreview,
   type DiagnosisRecord,
+  type DomainRecord,
   type LogLine,
   type StackInfo,
 } from "../api";
-import { formatBytes, formatTime, stateBadge } from "../format";
+import { formatBytes, formatTime, percent, stateBadge } from "../format";
 import { useT } from "../i18n";
 import { DeployModal } from "./DeployModal";
 import { useUi } from "./UiKit";
@@ -32,6 +34,8 @@ interface Props {
   containers: ContainerView[];
   dockerError: string | null;
   selectedId: string | null;
+  domains?: DomainRecord[];
+  memTotal?: number | null;
   onSelect: (id: string | null) => void;
   onRefresh: () => void;
   onOpenAiSettings: () => void;
@@ -41,6 +45,8 @@ export function Containers({
   containers,
   dockerError,
   selectedId,
+  domains = [],
+  memTotal = null,
   onSelect,
   onRefresh,
   onOpenAiSettings,
@@ -185,21 +191,24 @@ export function Containers({
           {t.noContainersMatch}
         </div>
       ) : (
-        <div class="rounded-xl border border-zinc-800 bg-zinc-900/40 overflow-x-auto">
+        <div class="tp-card overflow-x-auto">
           <table class="w-full text-left text-sm">
-            <thead class="border-b border-zinc-800 text-xs text-zinc-400 bg-zinc-900/60">
+            <thead class="border-b border-zinc-800 text-xs text-zinc-400 bg-zinc-900/70">
               <tr>
-                <th class="py-2.5 px-4 font-medium">{t.colContainer}</th>
-                <th class="py-2.5 px-3 font-medium">{t.colStatus}</th>
-                <th class="py-2.5 px-3 font-medium text-right">{t.colRam}</th>
-                <th class="py-2.5 px-3 font-medium hidden md:table-cell">{t.colPort}</th>
-                <th class="py-2.5 px-4 font-medium text-right">{t.colActions}</th>
+                <th class="py-3 px-4 font-medium">{t.colContainer}</th>
+                <th class="py-3 px-3 font-medium">{t.colStatus}</th>
+                <th class="py-3 px-3 font-medium text-right">{t.colRam}</th>
+                <th class="py-3 px-3 font-medium hidden md:table-cell">{t.colPort}</th>
+                <th class="py-3 px-4 font-medium text-right">{t.colActions}</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-zinc-800/70">
               {filtered.map((c) => {
                 const badge = stateBadge(c.state, t);
                 const busy = busyId === c.id;
+                const mapped = domains.find((d) => d.container_name === c.name);
+                const ramPct =
+                  c.mem_usage != null && memTotal ? percent(c.mem_usage, memTotal) : 0;
                 return (
                   <tr key={c.id} class="hover:bg-zinc-900/70 transition">
                     <td class="py-3 px-4">
@@ -208,6 +217,11 @@ export function Containers({
                         class="text-left group cursor-pointer"
                       >
                         <div class="font-medium text-zinc-100 group-hover:text-emerald-400 transition flex items-center gap-2">
+                          <span
+                            class={`h-2 w-2 rounded-full shrink-0 ${
+                              c.state === "running" ? "bg-emerald-400" : "bg-zinc-500"
+                            }`}
+                          />
                           <span>{c.name}</span>
                           {c.compose_project && (
                             <span class="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">
@@ -215,20 +229,52 @@ export function Containers({
                             </span>
                           )}
                         </div>
-                        <div class="text-xs text-zinc-500 font-mono truncate max-w-xs">{c.image}</div>
+                        <div class="text-xs text-zinc-500 font-mono truncate max-w-xs pl-4">
+                          {c.image}
+                        </div>
                       </button>
                     </td>
                     <td class="py-3 px-3">
-                      <span class={`inline-block text-[11px] px-2 py-0.5 rounded border ${badge.cls}`}>
+                      <span
+                        class={`inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full border ${badge.cls}`}
+                      >
+                        <span
+                          class={`h-1.5 w-1.5 rounded-full ${
+                            c.state === "running"
+                              ? "bg-emerald-400"
+                              : c.state === "dead"
+                                ? "bg-rose-400"
+                                : "bg-zinc-400"
+                          }`}
+                        />
                         {badge.label}
                       </span>
                       <div class="text-[11px] text-zinc-500 mt-0.5">{c.status}</div>
                     </td>
                     <td class="py-3 px-3 text-right font-mono text-xs text-zinc-300 tabular-nums">
-                      {c.mem_usage != null ? formatBytes(c.mem_usage) : "—"}
+                      <div>{c.mem_usage != null ? formatBytes(c.mem_usage) : "—"}</div>
+                      {c.mem_usage != null && memTotal != null && (
+                        <div class="mt-1 ml-auto w-20 h-1 rounded-full bg-zinc-800 overflow-hidden">
+                          <div
+                            class="h-full bg-emerald-500"
+                            style={{ width: `${Math.min(100, ramPct)}%` }}
+                          />
+                        </div>
+                      )}
                     </td>
                     <td class="py-3 px-3 hidden md:table-cell">
                       <div class="flex flex-wrap gap-1 max-w-xs">
+                        {mapped && (
+                          <a
+                            href={`https://${mapped.domain}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            class="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-500/12 border border-emerald-500/25 text-emerald-300 hover:bg-emerald-500/20"
+                          >
+                            {mapped.domain}
+                            <ExternalLink size={10} />
+                          </a>
+                        )}
                         {c.ports.slice(0, 3).map((p) => (
                           <span key={p} class="text-[11px] font-mono px-1.5 py-0.5 rounded bg-zinc-800/80 text-zinc-300">
                             {p}
@@ -240,7 +286,7 @@ export function Containers({
                       </div>
                     </td>
                     <td class="py-3 px-4 text-right whitespace-nowrap">
-                      <div class="inline-flex items-center gap-1">
+                      <div class="inline-flex items-center rounded-xl border border-zinc-800 bg-zinc-950/70 p-0.5 gap-0.5">
                         {c.state !== "running" ? (
                           <button
                             disabled={busy}

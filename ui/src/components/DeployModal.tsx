@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { FileCode2, Layers, Rocket, Terminal, X } from "lucide-preact";
 import { api, ApiErr, type AppTemplate, type StackInfo } from "../api";
 import { useT } from "../i18n";
+import { AppIcon } from "./AppIcon";
 import { useUi } from "./UiKit";
 
 interface Props {
@@ -127,11 +128,11 @@ export function DeployModal({ initialStack, initialTemplate, onClose, onDeployed
                   class="rounded-xl border border-zinc-800 bg-zinc-950/60 hover:border-emerald-500/50 hover:bg-zinc-900 p-4 text-left transition cursor-pointer space-y-1.5"
                 >
                   <div class="flex items-center justify-between gap-2">
-                    <span class="text-sm font-semibold text-zinc-100">
-                      <span class="mr-1.5">{tpl.icon}</span>
-                      {tpl.name}
+                    <span class="flex items-center gap-2 text-sm font-semibold text-zinc-100 min-w-0">
+                      <AppIcon id={tpl.id} category={tpl.category} size="sm" />
+                      <span class="truncate">{tpl.name}</span>
                     </span>
-                    <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                    <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 shrink-0">
                       ~{tpl.ram_hint}
                     </span>
                   </div>

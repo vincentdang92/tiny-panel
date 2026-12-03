@@ -8,7 +8,9 @@ import {
   Heart,
   KeyRound,
   Languages,
+  LayoutGrid,
   LogOut,
+  MessageSquare,
   Server,
   Sparkles,
   Trash2,
@@ -26,6 +28,8 @@ import { formatDuration } from "./format";
 import { I18nContext, useI18nState } from "./i18n";
 import { Login } from "./components/Login";
 import { Dashboard } from "./components/Dashboard";
+import { AppStore } from "./components/AppStore";
+import { Assistant } from "./components/Assistant";
 import { Containers } from "./components/Containers";
 import { Domains } from "./components/Domains";
 import { Audit } from "./components/Audit";
@@ -35,7 +39,7 @@ import { Clean } from "./components/Clean";
 import { PasswordModal } from "./components/PasswordModal";
 import { ConfirmDialog, ToastStack, UiContext, type ConfirmOptions, type ToastItem } from "./components/UiKit";
 
-type Tab = "dashboard" | "containers" | "domains" | "alerts" | "clean" | "audit" | "settings";
+type Tab = "dashboard" | "apps" | "containers" | "domains" | "alerts" | "clean" | "audit" | "settings";
 
 export function App() {
   const i18n = useI18nState();
@@ -45,6 +49,7 @@ export function App() {
   const [tab, setTab] = useState<Tab>("dashboard");
   const [selectedContainer, setSelectedContainer] = useState<string | null>(null);
   const [showPwModal, setShowPwModal] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
 
   const [confirmState, setConfirmState] = useState<{
     opts: ConfirmOptions;
@@ -153,6 +158,7 @@ export function App() {
                     {(
                       [
                         ["dashboard", t.navDashboard, Activity],
+                        ["apps", t.navApps, LayoutGrid],
                         ["containers", t.navContainers, Box],
                         ["domains", t.navDomains, Globe],
                         ["alerts", t.navAlerts, Bell],
@@ -192,6 +198,14 @@ export function App() {
                   </div>
 
                   <button
+                    onClick={() => setAssistantOpen(true)}
+                    class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 transition cursor-pointer"
+                  >
+                    <MessageSquare size={13} />
+                    <span class="hidden sm:inline">{t.navAssistant}</span>
+                  </button>
+
+                  <button
                     onClick={() => setLang(lang === "vi" ? "en" : "vi")}
                     title="Tiếng Việt / English"
                     class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-800 text-[11px] font-mono text-zinc-300 hover:bg-zinc-800 cursor-pointer"
@@ -227,6 +241,21 @@ export function App() {
                     setSelectedContainer(id);
                     setTab("containers");
                   }}
+                  onOpenApps={() => setTab("apps")}
+                  onOpenAssistant={() => setAssistantOpen(true)}
+                  onOpenDomains={() => setTab("domains")}
+                  onOpenClean={() => setTab("clean")}
+                  onOpenAlerts={() => setTab("alerts")}
+                />
+              )}
+              {tab === "apps" && (
+                <AppStore
+                  mode={host?.mode ?? "standalone"}
+                  containers={containers}
+                  memAvailableBytes={metrics?.mem_available ?? null}
+                  onDeployed={fetchContainers}
+                  onOpenDomains={() => setTab("domains")}
+                  onOpenContainers={() => setTab("containers")}
                 />
               )}
               {tab === "containers" && (
@@ -278,6 +307,25 @@ export function App() {
                   setAuthed(false);
                 }}
               />
+            )}
+
+            <Assistant
+              open={assistantOpen}
+              onClose={() => setAssistantOpen(false)}
+              containers={containers}
+              onRefresh={fetchContainers}
+              onOpenAiSettings={() => setTab("settings")}
+            />
+
+            {!assistantOpen && (
+              <button
+                type="button"
+                onClick={() => setAssistantOpen(true)}
+                class="fixed bottom-5 right-5 z-30 inline-flex items-center gap-2 px-3.5 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white shadow-xl transition cursor-pointer"
+              >
+                <MessageSquare size={15} />
+                <span>{t.navAssistant}</span>
+              </button>
             )}
           </div>
         )}

@@ -1,4 +1,14 @@
-import { Cpu, HardDrive, MemoryStick, Network } from "lucide-preact";
+import {
+  Bell,
+  Cpu,
+  Globe,
+  HardDrive,
+  LayoutGrid,
+  MemoryStick,
+  MessageSquare,
+  Network,
+  Trash2,
+} from "lucide-preact";
 import type { ContainerView, HistoryPoint, Snapshot } from "../api";
 import { formatBps, formatBytes, percent, stateBadge } from "../format";
 import { useT } from "../i18n";
@@ -10,6 +20,11 @@ interface Props {
   containers: ContainerView[];
   dockerError: string | null;
   onSelectContainer: (id: string) => void;
+  onOpenApps: () => void;
+  onOpenAssistant: () => void;
+  onOpenDomains: () => void;
+  onOpenClean: () => void;
+  onOpenAlerts: () => void;
 }
 
 function MeterBar({ value, warn = 85 }: { value: number; warn?: number }) {
@@ -22,7 +37,18 @@ function MeterBar({ value, warn = 85 }: { value: number; warn?: number }) {
   );
 }
 
-export function Dashboard({ metrics, history, containers, dockerError, onSelectContainer }: Props) {
+export function Dashboard({
+  metrics,
+  history,
+  containers,
+  dockerError,
+  onSelectContainer,
+  onOpenApps,
+  onOpenAssistant,
+  onOpenDomains,
+  onOpenClean,
+  onOpenAlerts,
+}: Props) {
   const { t } = useT();
   if (!metrics) {
     return (
@@ -46,6 +72,78 @@ export function Dashboard({ metrics, history, containers, dockerError, onSelectC
 
   return (
     <div class="space-y-6">
+      {containers.length === 0 && !dockerError ? (
+        <div class="rounded-xl border border-emerald-500/25 bg-zinc-900/60 p-5 space-y-4">
+          <div>
+            <h2 class="text-sm font-semibold text-zinc-100">{t.welcomeTitle}</h2>
+            <p class="text-xs text-zinc-400 mt-1">{t.welcomeDesc}</p>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={onOpenApps}
+              class="rounded-xl border border-zinc-800 bg-zinc-950/70 hover:border-emerald-500/40 p-4 text-left space-y-1.5 transition cursor-pointer"
+            >
+              <div class="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                <LayoutGrid size={15} /> {t.qaInstallApp}
+              </div>
+              <p class="text-[11px] text-zinc-400 leading-relaxed">{t.qaInstallAppSub}</p>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenAssistant}
+              class="rounded-xl border border-zinc-800 bg-zinc-950/70 hover:border-emerald-500/40 p-4 text-left space-y-1.5 transition cursor-pointer"
+            >
+              <div class="flex items-center gap-2 text-xs font-semibold text-sky-300">
+                <MessageSquare size={15} /> {t.qaAskAssistant}
+              </div>
+              <p class="text-[11px] text-zinc-400 leading-relaxed">{t.qaAskAssistantSub}</p>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenAlerts}
+              class="rounded-xl border border-zinc-800 bg-zinc-950/70 hover:border-emerald-500/40 p-4 text-left space-y-1.5 transition cursor-pointer"
+            >
+              <div class="flex items-center gap-2 text-xs font-semibold text-amber-300">
+                <Bell size={15} /> {t.qaSetupAlerts}
+              </div>
+              <p class="text-[11px] text-zinc-400 leading-relaxed">{t.qaSetupAlertsSub}</p>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenApps}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white cursor-pointer"
+          >
+            <LayoutGrid size={13} /> {t.qaInstallApp}
+          </button>
+          <button
+            type="button"
+            onClick={onOpenAssistant}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 cursor-pointer"
+          >
+            <MessageSquare size={13} class="text-emerald-400" /> {t.qaAskAssistant}
+          </button>
+          <button
+            type="button"
+            onClick={onOpenDomains}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 hover:bg-zinc-800 text-xs text-zinc-300 cursor-pointer"
+          >
+            <Globe size={13} /> {t.qaAttachDomain}
+          </button>
+          <button
+            type="button"
+            onClick={onOpenClean}
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900/60 hover:bg-zinc-800 text-xs text-zinc-300 cursor-pointer"
+          >
+            <Trash2 size={13} /> {t.qaCleanDisk}
+          </button>
+        </div>
+      )}
+
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
           <div class="flex items-center justify-between text-xs text-zinc-400">

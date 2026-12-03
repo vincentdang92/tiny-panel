@@ -272,7 +272,7 @@ pub async fn test_connection(cfg: &AiConfig) -> Result<String> {
     .await
 }
 
-async fn call_llm(cfg: &AiConfig, system: &str, user: &str) -> Result<String> {
+pub async fn call_llm(cfg: &AiConfig, system: &str, user: &str) -> Result<String> {
     let client = http_client()?;
     match cfg.provider {
         Provider::Gemini => call_gemini(&client, cfg, system, user).await,

@@ -106,7 +106,7 @@ export function ToastStack({
 }) {
   if (items.length === 0) return null;
   return (
-    <div class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)]">
+    <div class="fixed top-16 right-4 z-50 flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)]">
       {items.map((item) => (
         <div
           key={item.id}

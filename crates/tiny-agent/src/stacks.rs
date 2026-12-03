@@ -1,4 +1,4 @@
-//! Compose stacks & 1-click app templates.
+//! Compose stacks, 1-click app catalog and quick deploy.
 //!
 //! Security:
 //! - Stack names restricted to `[a-z0-9][a-z0-9_-]{0,47}`.
@@ -7,27 +7,664 @@
 //! - Removing a stack runs `docker compose down` WITHOUT `-v` (never deletes volumes).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::auth;
-use crate::store::set_mode;
+use crate::caddy;
+use crate::docker::DockerService;
+use crate::store::{set_mode, Db};
 
 const STACKS_DIR: &str = "stacks";
 const MAX_COMPOSE_BYTES: usize = 256 * 1024;
 const MAX_ENV_BYTES: usize = 64 * 1024;
 
+/// Static definition of a catalog app. Placeholders replaced at render time:
+/// `{{PORT}}`, `{{PORT2}}` (free localhost ports), `{{URL}}` (public or local URL),
+/// `{{HTTPS}}` (true/false), `{{PW1}}`, `{{PW2}}`, `{{SECRET}}` (generated secrets).
+pub struct TplDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub icon: &'static str,
+    pub desc_vi: &'static str,
+    pub desc_en: &'static str,
+    /// Container port to proxy a domain to.
+    pub port: u16,
+    /// Compose service that serves the web UI.
+    pub service: &'static str,
+    pub ram: &'static str,
+    /// Whether it makes sense to attach a domain (false for databases).
+    pub web: bool,
+    pub compose: &'static str,
+    pub env: &'static str,
+}
+
+pub const DEFS: &[TplDef] = &[
+    TplDef {
+        id: "wordpress",
+        name: "WordPress + MariaDB",
+        category: "website",
+        icon: "📝",
+        desc_vi: "Blog / website WordPress kèm database riêng",
+        desc_en: "WordPress blog / website with its own database",
+        port: 80,
+        service: "wordpress",
+        ram: "512 MB",
+        web: true,
+        compose: r#"services:
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: wordpress
+      MYSQL_USER: wp
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - wp_db:/var/lib/mysql
+  wordpress:
+    image: wordpress:php8.3-apache
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on:
+      - db
+    ports:
+      - "127.0.0.1:{{PORT}}:80"
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: wp
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD}
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_CONFIG_EXTRA: "if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && $$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') { $$_SERVER['HTTPS'] = 'on'; }"
+    volumes:
+      - wp_html:/var/www/html
+volumes:
+  wp_db:
+  wp_html:
+"#,
+        env: "DB_ROOT_PASSWORD={{PW1}}\nDB_PASSWORD={{PW2}}\n",
+    },
+    TplDef {
+        id: "ghost",
+        name: "Ghost Blog",
+        category: "website",
+        icon: "👻",
+        desc_vi: "Nền tảng blog / newsletter hiện đại, nhẹ hơn WordPress",
+        desc_en: "Modern blog / newsletter platform, lighter than WordPress",
+        port: 2368,
+        service: "ghost",
+        ram: "384 MB",
+        web: true,
+        compose: r#"services:
+  ghost:
+    image: ghost:5-alpine
+    restart: unless-stopped
+    mem_limit: 384m
+    ports:
+      - "127.0.0.1:{{PORT}}:2368"
+    environment:
+      url: {{URL}}
+      NODE_ENV: production
+      database__client: sqlite3
+      database__connection__filename: /var/lib/ghost/content/data/ghost.db
+    volumes:
+      - ghost_data:/var/lib/ghost/content
+volumes:
+  ghost_data:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "php-site",
+        name: "PHP Website + File Manager",
+        category: "website",
+        icon: "🌐",
+        desc_vi:
+            "Chạy web PHP/HTML thuần, upload file bằng giao diện web (cổng quản lý file riêng)",
+        desc_en: "Plain PHP/HTML site with a web file manager for uploads (separate port)",
+        port: 80,
+        service: "web",
+        ram: "192 MB",
+        web: true,
+        compose: r#"services:
+  web:
+    image: php:8.3-apache
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:{{PORT}}:80"
+    volumes:
+      - site_files:/var/www/html
+  files:
+    image: filebrowser/filebrowser:latest
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "127.0.0.1:{{PORT2}}:80"
+    environment:
+      FB_DATABASE: /database/filebrowser.db
+    volumes:
+      - site_files:/srv
+      - files_db:/database
+volumes:
+  site_files:
+  files_db:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "nginx",
+        name: "Nginx Web Mẫu",
+        category: "website",
+        icon: "🧪",
+        desc_vi: "Trang web mẫu siêu nhẹ để thử Domain + SSL ngay",
+        desc_en: "Tiny sample site to try Domain + SSL right away",
+        port: 80,
+        service: "web",
+        ram: "64 MB",
+        web: true,
+        compose: r#"services:
+  web:
+    image: nginx:alpine
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "127.0.0.1:{{PORT}}:80"
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "n8n",
+        name: "n8n Tự động hoá",
+        category: "automation",
+        icon: "⚡",
+        desc_vi: "Tự động hoá quy trình kiểu Zapier (nên có Swap trên VPS 1GB)",
+        desc_en: "Zapier-style workflow automation (add Swap on a 1GB VPS)",
+        port: 5678,
+        service: "n8n",
+        ram: "384 MB",
+        web: true,
+        compose: r#"services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    restart: unless-stopped
+    mem_limit: 384m
+    ports:
+      - "127.0.0.1:{{PORT}}:5678"
+    environment:
+      - GENERIC_TIMEZONE=Asia/Ho_Chi_Minh
+      - TZ=Asia/Ho_Chi_Minh
+      - WEBHOOK_URL={{URL}}/
+      - N8N_SECURE_COOKIE={{HTTPS}}
+    volumes:
+      - n8n_data:/home/node/.n8n
+volumes:
+  n8n_data:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "node-red",
+        name: "Node-RED",
+        category: "automation",
+        icon: "🔀",
+        desc_vi: "Kéo thả luồng xử lý cho IoT, webhook, API",
+        desc_en: "Drag-and-drop flows for IoT, webhooks and APIs",
+        port: 1880,
+        service: "node-red",
+        ram: "256 MB",
+        web: true,
+        compose: r#"services:
+  node-red:
+    image: nodered/node-red:latest
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:{{PORT}}:1880"
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+    volumes:
+      - nr_data:/data
+volumes:
+  nr_data:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "nocodb",
+        name: "NocoDB",
+        category: "tools",
+        icon: "🗂️",
+        desc_vi: "Biến database thành bảng tính kiểu Airtable",
+        desc_en: "Turn a database into an Airtable-like spreadsheet",
+        port: 8080,
+        service: "nocodb",
+        ram: "384 MB",
+        web: true,
+        compose: r#"services:
+  nocodb:
+    image: nocodb/nocodb:latest
+    restart: unless-stopped
+    mem_limit: 384m
+    ports:
+      - "127.0.0.1:{{PORT}}:8080"
+    volumes:
+      - nc_data:/usr/app/data
+volumes:
+  nc_data:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "uptime-kuma",
+        name: "Uptime Kuma",
+        category: "tools",
+        icon: "📈",
+        desc_vi: "Theo dõi website còn sống không, báo qua Telegram/email",
+        desc_en: "Monitor whether your sites are up, notify via Telegram/email",
+        port: 3001,
+        service: "uptime-kuma",
+        ram: "192 MB",
+        web: true,
+        compose: r#"services:
+  uptime-kuma:
+    image: louislam/uptime-kuma:1
+    restart: unless-stopped
+    mem_limit: 192m
+    ports:
+      - "127.0.0.1:{{PORT}}:3001"
+    volumes:
+      - kuma_data:/app/data
+volumes:
+  kuma_data:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "vaultwarden",
+        name: "Vaultwarden",
+        category: "tools",
+        icon: "🔐",
+        desc_vi: "Két mật khẩu cá nhân (tương thích Bitwarden), rất nhẹ",
+        desc_en: "Personal password vault (Bitwarden compatible), very light",
+        port: 80,
+        service: "vaultwarden",
+        ram: "64 MB",
+        web: true,
+        compose: r#"services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "127.0.0.1:{{PORT}}:80"
+    environment:
+      DOMAIN: {{URL}}
+      SIGNUPS_ALLOWED: "true"
+    volumes:
+      - vw_data:/data
+volumes:
+  vw_data:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "umami",
+        name: "Umami Analytics",
+        category: "tools",
+        icon: "📊",
+        desc_vi:
+            "Thống kê truy cập web tôn trọng quyền riêng tư (đăng nhập mặc định admin / umami)",
+        desc_en: "Privacy-friendly web analytics (default login admin / umami)",
+        port: 3000,
+        service: "umami",
+        ram: "576 MB",
+        web: true,
+        compose: r#"services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 192m
+    environment:
+      POSTGRES_DB: umami
+      POSTGRES_USER: umami
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - umami_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U umami -d umami"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  umami:
+    image: ghcr.io/umami-software/umami:postgresql-latest
+    restart: unless-stopped
+    mem_limit: 384m
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:{{PORT}}:3000"
+    environment:
+      DATABASE_URL: postgresql://umami:${DB_PASSWORD}@db:5432/umami
+      DATABASE_TYPE: postgresql
+      APP_SECRET: ${APP_SECRET}
+volumes:
+  umami_db:
+"#,
+        env: "DB_PASSWORD={{PW1}}\nAPP_SECRET={{SECRET}}\n",
+    },
+    TplDef {
+        id: "stirling-pdf",
+        name: "Stirling PDF",
+        category: "tools",
+        icon: "📄",
+        desc_vi: "Gộp, tách, nén, chuyển đổi PDF ngay trên web của bạn",
+        desc_en: "Merge, split, compress and convert PDFs on your own server",
+        port: 8080,
+        service: "stirling-pdf",
+        ram: "512 MB",
+        web: true,
+        compose: r#"services:
+  stirling-pdf:
+    image: stirlingtools/stirling-pdf:latest-ultra-lite
+    restart: unless-stopped
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:{{PORT}}:8080"
+    environment:
+      - DOCKER_ENABLE_SECURITY=false
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "filebrowser",
+        name: "FileBrowser",
+        category: "tools",
+        icon: "📁",
+        desc_vi: "Quản lý, upload, tải file qua web (xem log lấy mật khẩu admin lần đầu)",
+        desc_en:
+            "Manage, upload and download files in the browser (see logs for first admin password)",
+        port: 80,
+        service: "filebrowser",
+        ram: "64 MB",
+        web: true,
+        compose: r#"services:
+  filebrowser:
+    image: filebrowser/filebrowser:latest
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "127.0.0.1:{{PORT}}:80"
+    environment:
+      FB_DATABASE: /database/filebrowser.db
+    volumes:
+      - fb_files:/srv
+      - fb_db:/database
+volumes:
+  fb_files:
+  fb_db:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "memos",
+        name: "Memos",
+        category: "tools",
+        icon: "🗒️",
+        desc_vi: "Ghi chú nhanh kiểu mạng xã hội riêng tư",
+        desc_en: "Quick private notes in a microblog style",
+        port: 5230,
+        service: "memos",
+        ram: "128 MB",
+        web: true,
+        compose: r#"services:
+  memos:
+    image: neosmemo/memos:stable
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:{{PORT}}:5230"
+    volumes:
+      - memos_data:/var/opt/memos
+volumes:
+  memos_data:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "gitea",
+        name: "Gitea",
+        category: "dev",
+        icon: "🐙",
+        desc_vi: "Git server riêng giống GitHub, rất nhẹ (dùng SQLite)",
+        desc_en: "Self-hosted GitHub-like Git server, very light (SQLite)",
+        port: 3000,
+        service: "gitea",
+        ram: "256 MB",
+        web: true,
+        compose: r#"services:
+  gitea:
+    image: gitea/gitea:1
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:{{PORT}}:3000"
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+      - GITEA__server__ROOT_URL={{URL}}/
+    volumes:
+      - gitea_data:/data
+volumes:
+  gitea_data:
+"#,
+        env: "",
+    },
+    TplDef {
+        id: "postgres",
+        name: "PostgreSQL 16",
+        category: "database",
+        icon: "🐘",
+        desc_vi: "Database Postgres, chỉ mở nội bộ trên 127.0.0.1",
+        desc_en: "PostgreSQL database, bound to 127.0.0.1 only",
+        port: 5432,
+        service: "postgres",
+        ram: "256 MB",
+        web: false,
+        compose: r#"services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:{{PORT}}:5432"
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+volumes:
+  pg_data:
+"#,
+        env: "POSTGRES_PASSWORD={{PW1}}\n",
+    },
+    TplDef {
+        id: "mariadb",
+        name: "MariaDB 11",
+        category: "database",
+        icon: "🦭",
+        desc_vi: "Database MySQL tương thích, chỉ mở nội bộ trên 127.0.0.1",
+        desc_en: "MySQL-compatible database, bound to 127.0.0.1 only",
+        port: 3306,
+        service: "mariadb",
+        ram: "256 MB",
+        web: false,
+        compose: r#"services:
+  mariadb:
+    image: mariadb:11
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:{{PORT}}:3306"
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD}
+    volumes:
+      - maria_data:/var/lib/mysql
+volumes:
+  maria_data:
+"#,
+        env: "MARIADB_ROOT_PASSWORD={{PW1}}\n",
+    },
+    TplDef {
+        id: "mongodb",
+        name: "MongoDB 7",
+        category: "database",
+        icon: "🍃",
+        desc_vi: "Database NoSQL dạng document, chỉ mở nội bộ trên 127.0.0.1",
+        desc_en: "Document NoSQL database, bound to 127.0.0.1 only",
+        port: 27017,
+        service: "mongodb",
+        ram: "384 MB",
+        web: false,
+        compose: r#"services:
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    mem_limit: 384m
+    ports:
+      - "127.0.0.1:{{PORT}}:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
+    volumes:
+      - mongo_data:/data/db
+volumes:
+  mongo_data:
+"#,
+        env: "MONGO_PASSWORD={{PW1}}\n",
+    },
+    TplDef {
+        id: "redis",
+        name: "Redis 7",
+        category: "database",
+        icon: "🧱",
+        desc_vi: "Cache / hàng đợi nhẹ, chỉ mở nội bộ trên 127.0.0.1",
+        desc_en: "Light cache / queue, bound to 127.0.0.1 only",
+        port: 6379,
+        service: "redis",
+        ram: "128 MB",
+        web: false,
+        compose: r#"services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:{{PORT}}:6379"
+    volumes:
+      - redis_data:/data
+volumes:
+  redis_data:
+"#,
+        env: "",
+    },
+];
+
+pub fn find_def(id: &str) -> Option<&'static TplDef> {
+    DEFS.iter().find(|d| d.id == id)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AppTemplate {
     pub id: &'static str,
     pub name: &'static str,
+    pub category: &'static str,
+    pub icon: &'static str,
     pub description: &'static str,
+    pub description_en: &'static str,
     pub default_port: u16,
+    pub service: &'static str,
     pub ram_hint: &'static str,
+    pub web: bool,
     pub compose_yml: String,
     pub env_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderCtx {
+    pub port: u16,
+    pub port2: u16,
+    pub url: String,
+    pub https: bool,
+}
+
+/// Picks free localhost ports in 18080..19080 (not bound by anything right now).
+pub fn pick_ports(n: usize) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for p in 18080u16..19080 {
+        if out.len() >= n {
+            break;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            out.push(p);
+        }
+    }
+    let mut next = 18080u16;
+    while out.len() < n {
+        out.push(next);
+        next += 1;
+    }
+    out
+}
+
+pub fn render(def: &TplDef, ctx: &RenderCtx) -> Result<(String, String)> {
+    let pw1 = auth::generate_password()?;
+    let pw2 = auth::generate_password()?;
+    let secret = auth::hex(&auth::random_bytes::<16>()?);
+    let sub = |s: &str| {
+        s.replace("{{PORT2}}", &ctx.port2.to_string())
+            .replace("{{PORT}}", &ctx.port.to_string())
+            .replace("{{URL}}", &ctx.url)
+            .replace("{{HTTPS}}", if ctx.https { "true" } else { "false" })
+            .replace("{{PW1}}", &pw1)
+            .replace("{{PW2}}", &pw2)
+            .replace("{{SECRET}}", &secret)
+    };
+    Ok((sub(def.compose), sub(def.env)))
+}
+
+pub fn templates() -> Vec<AppTemplate> {
+    let ports = pick_ports(2);
+    let ctx = RenderCtx {
+        port: ports[0],
+        port2: ports[1],
+        url: format!("http://localhost:{}", ports[0]),
+        https: false,
+    };
+    DEFS.iter()
+        .filter_map(|d| {
+            let (compose_yml, env_text) = render(d, &ctx).ok()?;
+            Some(AppTemplate {
+                id: d.id,
+                name: d.name,
+                category: d.category,
+                icon: d.icon,
+                description: d.desc_vi,
+                description_en: d.desc_en,
+                default_port: d.port,
+                service: d.service,
+                ram_hint: d.ram,
+                web: d.web,
+                compose_yml,
+                env_text,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,162 +713,10 @@ fn stack_dir(data_dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
-pub fn templates() -> Vec<AppTemplate> {
-    let pw = || auth::generate_password().unwrap_or_else(|_| "ChangeMe123456".into());
-    vec![
-        AppTemplate {
-            id: "nginx",
-            name: "Nginx Web Mẫu",
-            description: "Web tĩnh nhẹ để test Domain + SSL ngay lập tức",
-            default_port: 80,
-            ram_hint: "64 MB",
-            compose_yml: "\
-services:
-  web:
-    image: nginx:alpine
-    restart: unless-stopped
-    mem_limit: 64m
-    ports:
-      - \"127.0.0.1:8080:80\"
-"
-            .into(),
-            env_text: String::new(),
-        },
-        AppTemplate {
-            id: "n8n",
-            name: "n8n Tự động hoá",
-            description: "Workflow automation phổ biến (gợi ý VPS ≥ 1GB + Swap)",
-            default_port: 5678,
-            ram_hint: "384 MB",
-            compose_yml: "\
-services:
-  n8n:
-    image: docker.n8n.io/n8nio/n8n:latest
-    restart: unless-stopped
-    mem_limit: 384m
-    ports:
-      - \"127.0.0.1:5678:5678\"
-    environment:
-      - GENERIC_TIMEZONE=Asia/Ho_Chi_Minh
-      - TZ=Asia/Ho_Chi_Minh
-    volumes:
-      - n8n_data:/home/node/.n8n
-volumes:
-  n8n_data:
-"
-            .into(),
-            env_text: String::new(),
-        },
-        AppTemplate {
-            id: "uptime-kuma",
-            name: "Uptime Kuma",
-            description: "Theo dõi uptime website & dịch vụ, giao diện đẹp",
-            default_port: 3001,
-            ram_hint: "192 MB",
-            compose_yml: "\
-services:
-  uptime-kuma:
-    image: louislam/uptime-kuma:1
-    restart: unless-stopped
-    mem_limit: 192m
-    ports:
-      - \"127.0.0.1:3001:3001\"
-    volumes:
-      - kuma_data:/app/data
-volumes:
-  kuma_data:
-"
-            .into(),
-            env_text: String::new(),
-        },
-        AppTemplate {
-            id: "wordpress",
-            name: "WordPress + MariaDB",
-            description: "Blog / website WordPress kèm database riêng",
-            default_port: 80,
-            ram_hint: "512 MB",
-            compose_yml: "\
-services:
-  db:
-    image: mariadb:11
-    restart: unless-stopped
-    mem_limit: 256m
-    environment:
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
-      MYSQL_DATABASE: wordpress
-      MYSQL_USER: wp
-      MYSQL_PASSWORD: ${DB_PASSWORD}
-    volumes:
-      - wp_db:/var/lib/mysql
-  wordpress:
-    image: wordpress:php8.3-apache
-    restart: unless-stopped
-    mem_limit: 256m
-    depends_on:
-      - db
-    ports:
-      - \"127.0.0.1:8081:80\"
-    environment:
-      WORDPRESS_DB_HOST: db
-      WORDPRESS_DB_USER: wp
-      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD}
-      WORDPRESS_DB_NAME: wordpress
-    volumes:
-      - wp_html:/var/www/html
-volumes:
-  wp_db:
-  wp_html:
-"
-            .into(),
-            env_text: format!("DB_ROOT_PASSWORD={}\nDB_PASSWORD={}\n", pw(), pw()),
-        },
-        AppTemplate {
-            id: "postgres",
-            name: "PostgreSQL 16",
-            description: "Database Postgres chỉ mở nội bộ 127.0.0.1:5432",
-            default_port: 5432,
-            ram_hint: "256 MB",
-            compose_yml: "\
-services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    mem_limit: 256m
-    ports:
-      - \"127.0.0.1:5432:5432\"
-    environment:
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    volumes:
-      - pg_data:/var/lib/postgresql/data
-volumes:
-  pg_data:
-"
-            .into(),
-            env_text: format!("POSTGRES_PASSWORD={}\n", pw()),
-        },
-        AppTemplate {
-            id: "redis",
-            name: "Redis 7",
-            description: "Cache / Queue nhẹ chỉ mở nội bộ 127.0.0.1:6379",
-            default_port: 6379,
-            ram_hint: "128 MB",
-            compose_yml: "\
-services:
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    mem_limit: 128m
-    ports:
-      - \"127.0.0.1:6379:6379\"
-    volumes:
-      - redis_data:/data
-volumes:
-  redis_data:
-"
-            .into(),
-            env_text: String::new(),
-        },
-    ]
+pub fn stack_exists(data_dir: &Path, name: &str) -> bool {
+    stack_dir(data_dir, name)
+        .map(|d| d.join("compose.yml").exists())
+        .unwrap_or(false)
 }
 
 pub fn list_stacks(data_dir: &Path) -> Result<Vec<StackInfo>> {
@@ -337,6 +822,139 @@ pub async fn remove_stack(data_dir: &Path, name: &str) -> Result<String> {
     Ok(combined)
 }
 
+// ---- quick deploy ----
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuickDeployRequest {
+    pub template: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub force_dns: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuickDeployResult {
+    pub stack: String,
+    pub template: String,
+    pub container: Option<String>,
+    /// Public https URL when a domain was attached, otherwise None.
+    pub url: Option<String>,
+    pub local_port: u16,
+    pub domain_error: Option<String>,
+}
+
+async fn find_service_container(
+    docker: &DockerService,
+    stack: &str,
+    service: &str,
+) -> Option<String> {
+    let list = docker.list(false).await.ok()?;
+    list.into_iter()
+        .find(|c| c.compose_project.as_deref() == Some(stack) && c.name.contains(service))
+        .map(|c| c.name)
+}
+
+/// Deploys a catalog app in one step (optionally attaching a domain with SSL).
+pub async fn quick_deploy(
+    db: &Db,
+    docker: &DockerService,
+    data_dir: &Path,
+    mode: &str,
+    req: QuickDeployRequest,
+) -> Result<QuickDeployResult> {
+    let def =
+        find_def(&req.template).ok_or_else(|| anyhow!("Không có template '{}'", req.template))?;
+    let stack = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => validate_stack_name(n)?,
+        None => def.id.to_string(),
+    };
+    if stack_exists(data_dir, &stack) {
+        bail!("Stack '{stack}' đã tồn tại, hãy chọn tên khác");
+    }
+
+    let domain = match req
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(d) => {
+            if !def.web {
+                bail!(
+                    "Ứng dụng '{}' không có giao diện web để gắn domain",
+                    def.name
+                );
+            }
+            if mode != "standalone" {
+                bail!("Gắn domain chỉ khả dụng ở chế độ Standalone");
+            }
+            let d = caddy::validate_domain(d)?;
+            caddy::check_dns(&d, req.force_dns).await?;
+            Some(d)
+        }
+        None => None,
+    };
+
+    let ports = pick_ports(2);
+    let ctx = RenderCtx {
+        port: ports[0],
+        port2: ports[1],
+        url: match &domain {
+            Some(d) => format!("https://{d}"),
+            None => format!("http://localhost:{}", ports[0]),
+        },
+        https: domain.is_some(),
+    };
+    let (compose_yml, env_text) = render(def, &ctx)?;
+    deploy_stack(
+        data_dir,
+        DeployStackRequest {
+            name: stack.clone(),
+            compose_yml,
+            env_text,
+        },
+    )
+    .await?;
+
+    // Wait (up to ~30s) for the service container to appear.
+    let mut container = None;
+    for _ in 0..30 {
+        container = find_service_container(docker, &stack, def.service).await;
+        if container.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let mut url = None;
+    let mut domain_error = None;
+    if let Some(d) = &domain {
+        match &container {
+            Some(c) => {
+                match caddy::add_domain(caddy::DEFAULT_ADMIN_URL, db, docker, d, c, def.port, true)
+                    .await
+                {
+                    Ok(rec) => url = Some(format!("https://{}", rec.domain)),
+                    Err(e) => domain_error = Some(e.to_string()),
+                }
+            }
+            None => domain_error = Some("Container chưa sẵn sàng để gắn domain".into()),
+        }
+    }
+
+    Ok(QuickDeployResult {
+        stack,
+        template: def.id.to_string(),
+        container,
+        url,
+        local_port: ports[0],
+        domain_error,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,9 +968,76 @@ mod tests {
     }
 
     #[test]
-    fn templates_are_non_empty() {
-        let list = templates();
-        assert!(list.len() >= 5);
-        assert!(list.iter().all(|t| t.compose_yml.contains("services:")));
+    fn catalog_is_consistent() {
+        assert!(DEFS.len() >= 15);
+        let mut ids: Vec<&str> = DEFS.iter().map(|d| d.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), DEFS.len(), "duplicate template ids");
+
+        let ctx = RenderCtx {
+            port: 18080,
+            port2: 18081,
+            url: "https://app.example.com".into(),
+            https: true,
+        };
+        for d in DEFS {
+            assert!(
+                ["website", "automation", "tools", "dev", "database"].contains(&d.category),
+                "{}",
+                d.id
+            );
+            let (compose, env) = render(d, &ctx).unwrap();
+            assert!(compose.contains("services:"), "{}", d.id);
+            assert!(
+                !compose.contains("{{") && !env.contains("{{"),
+                "{} leftover placeholder",
+                d.id
+            );
+            assert!(
+                compose.contains(&format!("\n  {}:\n", d.service)),
+                "{} missing service {}",
+                d.id,
+                d.service
+            );
+            assert!(compose.contains("mem_limit"), "{} must cap RAM", d.id);
+            assert_eq!(d.web, !(d.category == "database"), "{}", d.id);
+            assert!(validate_stack_name(d.id).is_ok(), "{}", d.id);
+        }
+    }
+
+    #[test]
+    fn databases_only_bind_localhost() {
+        let ctx = RenderCtx {
+            port: 18080,
+            port2: 18081,
+            url: "http://localhost:18080".into(),
+            https: false,
+        };
+        for d in DEFS.iter().filter(|d| d.category == "database") {
+            let (compose, _) = render(d, &ctx).unwrap();
+            assert!(compose.contains("\"127.0.0.1:18080:"), "{}", d.id);
+        }
+    }
+
+    #[test]
+    fn render_generates_distinct_secrets() {
+        let d = find_def("wordpress").unwrap();
+        let ctx = RenderCtx {
+            port: 1,
+            port2: 2,
+            url: String::new(),
+            https: false,
+        };
+        let (_, env1) = render(d, &ctx).unwrap();
+        let (_, env2) = render(d, &ctx).unwrap();
+        assert_ne!(env1, env2);
+    }
+
+    #[test]
+    fn picks_distinct_ports() {
+        let p = pick_ports(2);
+        assert_eq!(p.len(), 2);
+        assert_ne!(p[0], p[1]);
     }
 }

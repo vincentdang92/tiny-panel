@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::ai::{self, AiConfigUpdate, AiConfigView};
 use crate::alerts::{self, AlertsConfigUpdate, AlertsConfigView};
+use crate::assistant::{self, ActionResult, ChatMsg, ChatReply, PlannedAction};
 use crate::auth::{self, sha256_hex, RateLimiter, SESSION_COOKIE, SESSION_TTL_SECS};
 use crate::caddy;
 use crate::commands;
@@ -147,6 +148,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/templates", get(list_templates))
         .route("/api/stacks/convert-run", post(convert_docker_run))
+        .route("/api/stacks/quick", post(quick_deploy))
+        .route("/api/chat", post(chat))
+        .route("/api/chat/execute", post(chat_execute))
         .route("/api/stacks", get(list_stacks).post(deploy_stack))
         .route("/api/stacks/{name}", axum::routing::delete(delete_stack))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -781,6 +785,118 @@ async fn delete_stack(
     Ok(Json(json!({ "ok": true, "output": output })))
 }
 
+async fn quick_deploy(
+    State(st): State<AppState>,
+    Json(body): Json<stacks::QuickDeployRequest>,
+) -> Result<Json<stacks::QuickDeployResult>, ApiError> {
+    let template = body.template.clone();
+    let res = stacks::quick_deploy(&st.db, &st.docker, &st.data_dir, &st.mode, body)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "quick_deploy",
+        Some(&res.stack),
+        Some(&template),
+    );
+    Ok(Json(res))
+}
+
+// ---- assistant (chat + approve-to-run) ----
+
+fn assistant_env(st: &AppState) -> assistant::Env<'_> {
+    assistant::Env {
+        db: &st.db,
+        docker: &st.docker,
+        data_dir: st.data_dir.as_path(),
+        mode: st.mode.as_str(),
+        metrics: st.metrics.as_ref(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatRequest {
+    message: String,
+    #[serde(default)]
+    history: Vec<ChatMsg>,
+    #[serde(default)]
+    lang: Option<String>,
+}
+
+async fn chat(
+    State(st): State<AppState>,
+    Json(body): Json<ChatRequest>,
+) -> Result<Json<ChatReply>, ApiError> {
+    if body.message.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Tin nhắn trống"));
+    }
+    let lang = assistant::norm_lang(body.lang.as_deref());
+    let reply = assistant::chat(&assistant_env(&st), lang, &body.history, &body.message)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(reply))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteRequest {
+    actions: Vec<PlannedAction>,
+    #[serde(default)]
+    lang: Option<String>,
+}
+
+async fn chat_execute(
+    State(st): State<AppState>,
+    Json(body): Json<ExecuteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if body.actions.is_empty() || body.actions.len() > 5 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Danh sách hành động không hợp lệ",
+        ));
+    }
+    let lang = assistant::norm_lang(body.lang.as_deref());
+    let env = assistant_env(&st);
+    let actor = current_actor(&st);
+    let mut results: Vec<ActionResult> = Vec::new();
+
+    for action in &body.actions {
+        // Re-validate against live state for every action: the client is never trusted.
+        let ctx = assistant::Ctx::load(&env).await;
+        let summary = match assistant::validate(action, &ctx, lang) {
+            Ok(s) => s,
+            Err(e) => {
+                results.push(ActionResult {
+                    summary: action.kind().to_string(),
+                    ok: false,
+                    message: e,
+                });
+                continue;
+            }
+        };
+        match assistant::execute(action, &env, &ctx, lang).await {
+            Ok(message) => {
+                st.db.audit_best_effort(
+                    &actor,
+                    &format!("assistant_{}", action.kind()),
+                    Some(&action.target()),
+                    None,
+                );
+                results.push(ActionResult {
+                    summary,
+                    ok: true,
+                    message,
+                });
+            }
+            Err(e) => results.push(ActionResult {
+                summary,
+                ok: false,
+                message: e.to_string(),
+            }),
+        }
+    }
+    Ok(Json(json!({ "results": results })))
+}
+
 // ---- startup ----
 
 pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
@@ -1165,6 +1281,60 @@ mod tests {
         assert_eq!(v["configured"], true);
         assert_eq!(v["key_preview"], "AIza...3456");
         assert!(v.get("api_key").is_none());
+    }
+
+    #[tokio::test]
+    async fn templates_and_chat_endpoints_work() {
+        let app = router(test_state());
+        let cookie = login(&app).await;
+
+        let (status, _, v) = send(
+            &app,
+            req("GET", "/api/templates")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let arr = v.as_array().unwrap();
+        assert!(arr.len() >= 15);
+        assert!(arr[0]["category"].is_string() && arr[0]["icon"].is_string());
+
+        let (status, _, v) = send(
+            &app,
+            req("POST", "/api/chat")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "message": "cài n8n", "lang": "vi" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["fallback"], true);
+        let actions = v["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["action"]["type"], "deploy_template");
+
+        let (status, _, v) = send(
+            &app,
+            req("POST", "/api/chat/execute")
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "lang": "vi",
+                        "actions": [{ "type": "container_action", "container": "nonexistent", "action": "restart" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["results"][0]["ok"], false);
     }
 
     #[test]

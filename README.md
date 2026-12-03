@@ -1,9 +1,12 @@
 # TinyPanel
 
-> Panel Docker siêu nhẹ cho VPS 1GB, có bác sĩ AI. **Phiên bản v0.1.0 — cài 1 lệnh, sẵn sàng sử dụng.**
+> Panel Docker siêu nhẹ cho VPS 1GB, dành cho cả người no-code / low-code. **Phiên bản v0.2.0 — cài 1 lệnh, triển khai ứng dụng 1-click.**
 
 - 🪶 Một file binary tĩnh ~5MB, **RAM ~5MB** khi chạy (bản release)
-- 🩺 **"Tại sao app chết?"** — AI chẩn đoán bằng tiếng Việt (Gemini/OpenAI/Anthropic/Ollama), tự che mật khẩu/token
+- 🛍️ **Kho ứng dụng 1-Click (18+ app):** WordPress, Ghost, PHP + File Manager, n8n, Node-RED, NocoDB, Uptime Kuma, Vaultwarden, Umami, Stirling-PDF, FileBrowser, Memos, Gitea, Postgres/MariaDB/Mongo/Redis — tự sinh mật khẩu, giới hạn RAM, gắn Domain + SSL ngay lúc cài
+- 💬 **Trợ lý Chat (Approve-to-Run):** Gõ tiếng Việt hoặc tiếng Anh để cài web, khởi động lại container, dọn ổ đĩa, chẩn đoán lỗi — bạn bấm **Thực hiện** mới chạy, an toàn tuyệt đối
+- 🌐 **Song ngữ Việt / Anh** & giao diện tối ưu cho người không chuyên (no-code / low-code)
+- 🩺 **"Tại sao app chết?"** — AI chẩn đoán bằng tiếng Việt/Anh (Gemini/OpenAI/Anthropic/Ollama), tự che mật khẩu/token
 - 📣 **Telegram & Webhook** báo ngay khi container chết/OOM/restart liên tục, kèm nguyên nhân từ AI
 - 🧹 **Dọn ổ đĩa 1 click** (xem trước dung lượng, không bao giờ tự xoá volume)
 - 🔒 **Domain + SSL tự động** qua Caddy Admin API, kiểm tra DNS trước khi gắn

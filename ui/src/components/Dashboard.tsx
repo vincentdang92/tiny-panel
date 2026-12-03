@@ -430,6 +430,15 @@ export function Dashboard({
                             {c.compose_project}
                           </span>
                         )}
+                        <span
+                          class={`text-[10px] px-1.5 py-0.5 rounded border ${
+                            c.mount_count > 0
+                              ? "border-sky-500/25 bg-sky-500/10 text-sky-300"
+                              : "border-amber-500/25 bg-amber-500/10 text-amber-300"
+                          }`}
+                        >
+                          {c.mount_count > 0 ? `💾 ${c.mount_count}` : "Stateless"}
+                        </span>
                       </div>
                       <div class="text-[11px] text-zinc-500 font-mono truncate pl-4 mt-0.5">
                         {c.image}

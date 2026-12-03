@@ -8,8 +8,8 @@ use std::str::FromStr;
 
 use bollard::container::LogOutput;
 use bollard::models::{
-    ContainerInspectResponse, ContainerMemoryStats, ContainerSummary, EventMessage, PortSummary,
-    SystemDataUsageResponse,
+    ContainerInspectResponse, ContainerMemoryStats, ContainerSummary, EventMessage, MountPoint,
+    PortSummary, SystemDataUsageResponse,
 };
 use bollard::query_parameters::{
     EventsOptionsBuilder, ListContainersOptionsBuilder, ListVolumesOptions, LogsOptionsBuilder,
@@ -128,6 +128,45 @@ impl FromStr for Action {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MountView {
+    pub kind: String,
+    pub name: Option<String>,
+    pub source: String,
+    pub destination: String,
+    pub rw: bool,
+}
+
+fn extract_mounts(raw: Option<Vec<MountPoint>>) -> Vec<MountView> {
+    let mut out: Vec<MountView> = raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|m| {
+            let dest = m.destination?;
+            let kind = m
+                .typ
+                .map(|t| t.to_string().to_ascii_lowercase())
+                .unwrap_or_else(|| "volume".into());
+            Some(MountView {
+                kind,
+                name: m.name.filter(|s| !s.is_empty()),
+                source: m.source.unwrap_or_default(),
+                destination: dest,
+                rw: m.rw.unwrap_or(true),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.destination.cmp(&b.destination));
+    out
+}
+
+fn count_persistent(mounts: &[MountView]) -> usize {
+    mounts
+        .iter()
+        .filter(|m| m.kind == "volume" || m.kind == "bind")
+        .count()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ContainerView {
     pub id: String,
@@ -143,6 +182,7 @@ pub struct ContainerView {
     pub compose_project: Option<String>,
     /// Working-set memory in bytes (running containers only).
     pub mem_usage: Option<u64>,
+    pub mount_count: usize,
 }
 
 fn format_port_summary(p: &PortSummary) -> String {
@@ -184,6 +224,7 @@ impl ContainerView {
             .collect();
         ports.sort();
         ports.dedup();
+        let mount_count = count_persistent(&extract_mounts(s.mounts));
         Self {
             short_id: short_id(&id),
             id,
@@ -195,6 +236,7 @@ impl ContainerView {
             ports,
             compose_project,
             mem_usage: None,
+            mount_count,
         }
     }
 
@@ -228,6 +270,7 @@ pub struct ContainerDetail {
     pub env: Vec<EnvVar>,
     pub ports: Vec<String>,
     pub networks: Vec<String>,
+    pub mounts: Vec<MountView>,
 }
 
 impl ContainerDetail {
@@ -236,6 +279,7 @@ impl ContainerDetail {
         let config = r.config.unwrap_or_default();
         let host = r.host_config.unwrap_or_default();
         let net = r.network_settings.unwrap_or_default();
+        let mounts = extract_mounts(r.mounts);
 
         let env = config
             .env
@@ -306,6 +350,7 @@ impl ContainerDetail {
             env,
             ports,
             networks,
+            mounts,
         }
     }
 }
@@ -888,12 +933,21 @@ mod tests {
                 "com.docker.compose.project".to_string(),
                 "shop".to_string(),
             )])),
+            mounts: Some(vec![MountPoint {
+                typ: Some("volume".into()),
+                name: Some("wp_html".into()),
+                source: Some("/var/lib/docker/volumes/wp_html/_data".into()),
+                destination: Some("/var/www/html".into()),
+                rw: Some(true),
+                ..Default::default()
+            }]),
             ..Default::default()
         };
         let v = ContainerView::from_summary(s);
         assert_eq!(v.name, "api");
         assert_eq!(v.short_id, "0123456789ab");
         assert_eq!(v.compose_project.as_deref(), Some("shop"));
+        assert_eq!(v.mount_count, 1);
         assert_eq!(v.ports.len(), 2);
         assert!(v.ports.iter().any(|p| p.starts_with("0.0.0.0:8080->3000/")));
     }
@@ -918,6 +972,13 @@ mod tests {
                 memory: Some(256 * 1024 * 1024),
                 ..Default::default()
             }),
+            mounts: Some(vec![MountPoint {
+                typ: Some("bind".into()),
+                source: Some("/srv/site".into()),
+                destination: Some("/var/www/html".into()),
+                rw: Some(true),
+                ..Default::default()
+            }]),
             ..Default::default()
         };
         let d = ContainerDetail::from_inspect(r);
@@ -928,6 +989,10 @@ mod tests {
         assert_eq!(d.mem_limit, Some(256 * 1024 * 1024));
         assert_eq!(d.env[0].value, tiny_core::redact::REDACTED);
         assert_eq!(d.env[1].value, "3000");
+        assert_eq!(d.mounts.len(), 1);
+        assert_eq!(d.mounts[0].kind, "bind");
+        assert_eq!(d.mounts[0].source, "/srv/site");
+        assert_eq!(d.mounts[0].destination, "/var/www/html");
     }
 
     #[test]

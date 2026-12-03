@@ -250,6 +250,7 @@ pub fn docker_run_to_compose(input: &str) -> Result<ConvertedRun, String> {
 pub struct SecurityReport {
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
+    pub stateless: bool,
 }
 
 fn strip_quotes(s: &str) -> &str {
@@ -363,11 +364,13 @@ fn is_sensitive_host_path(src: &str) -> bool {
 /// Inspects a `compose.yml` string for container-escape risks and missing resource/network guards.
 pub fn inspect_compose_security(compose_yml: &str) -> SecurityReport {
     let mut report = SecurityReport::default();
+    let mut in_services = false;
     let mut section: Option<(&'static str, usize)> = None;
     let mut has_mem_limit = false;
     let mut has_pids_limit = false;
     let mut has_no_new_privs = false;
     let mut has_public_port = false;
+    let mut has_service_volume = false;
 
     for raw_line in compose_yml.lines() {
         let trimmed = raw_line.trim();
@@ -375,6 +378,11 @@ pub fn inspect_compose_security(compose_yml: &str) -> SecurityReport {
             continue;
         }
         let indent = line_indent(raw_line);
+        if indent == 0 {
+            in_services = trimmed == "services:";
+            section = None;
+            continue;
+        }
         if let Some((_, sec_indent)) = section {
             if indent <= sec_indent && !trimmed.starts_with('-') {
                 section = None;
@@ -444,8 +452,14 @@ pub fn inspect_compose_security(compose_yml: &str) -> SecurityReport {
                 }
                 "volumes" => {
                     let candidate = if trimmed.starts_with('-') {
+                        if in_services {
+                            has_service_volume = true;
+                        }
                         extract_volume_source(trimmed)
                     } else if lower.starts_with("source:") {
+                        if in_services {
+                            has_service_volume = true;
+                        }
                         Some(strip_quotes(trimmed["source:".len()..].trim()).to_string())
                     } else {
                         None
@@ -503,9 +517,107 @@ pub fn inspect_compose_security(compose_yml: &str) -> SecurityReport {
         );
     }
 
+    report.stateless = !has_service_volume;
     report.blockers.sort();
     report.blockers.dedup();
     report
+}
+
+fn default_data_dest(image_lower: &str) -> &'static str {
+    if image_lower.contains("wordpress") || image_lower.contains("php") {
+        "/var/www/html"
+    } else if image_lower.contains("nginx") || image_lower.contains("httpd") {
+        "/usr/share/nginx/html"
+    } else if image_lower.contains("mariadb") || image_lower.contains("mysql") {
+        "/var/lib/mysql"
+    } else if image_lower.contains("postgres") {
+        "/var/lib/postgresql/data"
+    } else if image_lower.contains("mongo") {
+        "/data/db"
+    } else if image_lower.contains("ghost") {
+        "/var/lib/ghost/content"
+    } else if image_lower.contains("n8n") {
+        "/home/node/.n8n"
+    } else if image_lower.contains("redis")
+        || image_lower.contains("vaultwarden")
+        || image_lower.contains("node-red")
+        || image_lower.contains("gitea")
+    {
+        "/data"
+    } else {
+        "/app/data"
+    }
+}
+
+/// Attaches a named persistent volume to the first service when a Compose file has no volumes.
+pub fn attach_default_volume(compose_yml: &str) -> String {
+    if !inspect_compose_security(compose_yml).stateless {
+        return compose_yml.to_string();
+    }
+    let lines: Vec<&str> = compose_yml.lines().collect();
+    let mut in_services = false;
+    let mut first_svc: Option<String> = None;
+    let mut insert_after_idx: Option<usize> = None;
+    let mut pad_str = String::from("    ");
+    let mut dest = "/app/data";
+
+    for (idx, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line_indent(line);
+        if indent == 0 {
+            in_services = t == "services:";
+            if !in_services && first_svc.is_some() {
+                break;
+            }
+            continue;
+        }
+        if in_services && indent == 2 && t.ends_with(':') && !t.starts_with('-') {
+            if first_svc.is_some() {
+                break;
+            }
+            first_svc = Some(t.trim_end_matches(':').to_string());
+            continue;
+        }
+        if first_svc.is_some() && t.to_ascii_lowercase().starts_with("image:") {
+            let img = t["image:".len()..].trim().to_ascii_lowercase();
+            dest = default_data_dest(&img);
+            pad_str = " ".repeat(indent);
+            insert_after_idx = Some(idx);
+            break;
+        }
+    }
+
+    let (Some(svc), Some(after_idx)) = (first_svc, insert_after_idx) else {
+        return compose_yml.to_string();
+    };
+    let vol_name = format!("{}_data", sanitize_name(&svc).replace('-', "_"));
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 6);
+    let mut has_top_volumes = false;
+    for (idx, line) in lines.iter().enumerate() {
+        out.push((*line).to_string());
+        if idx == after_idx {
+            out.push(format!("{pad_str}volumes:"));
+            out.push(format!("{pad_str}  - {vol_name}:{dest}"));
+        }
+        if line_indent(line) == 0 && line.trim() == "volumes:" {
+            has_top_volumes = true;
+            out.push(format!("  {vol_name}:"));
+        }
+    }
+    if !has_top_volumes {
+        out.push("volumes:".to_string());
+        out.push(format!("  {vol_name}:"));
+    }
+
+    let mut res = out.join("\n");
+    if compose_yml.ends_with('\n') {
+        res.push('\n');
+    }
+    res
 }
 
 /// Hardens a `compose.yml` by binding public ports to `127.0.0.1` and injecting
@@ -704,8 +816,25 @@ mod tests {
         assert!(hardened.contains("\"127.0.0.1:8080:80\""), "{hardened}");
         let rep2 = inspect_compose_security(&hardened);
         assert!(
-            rep2.blockers.is_empty() && rep2.warnings.is_empty(),
+            rep2.blockers.is_empty() && rep2.warnings.is_empty() && !rep2.stateless,
             "{rep2:?}"
         );
+    }
+
+    #[test]
+    fn stateless_detection_and_auto_volume_attach() {
+        let out = docker_run_to_compose("docker run -d -p 8080:80 wordpress:latest").unwrap();
+        let rep = inspect_compose_security(&out.compose_yml);
+        assert!(rep.stateless);
+
+        let fixed = attach_default_volume(&out.compose_yml);
+        assert!(fixed.contains("wordpress_data:/var/www/html"), "{fixed}");
+        assert!(fixed.contains("\nvolumes:\n  wordpress_data:"), "{fixed}");
+        let rep2 = inspect_compose_security(&fixed);
+        assert!(!rep2.stateless, "{rep2:?}");
+
+        let custom_bind = "services:\n  web:\n    image: nginx:alpine\n    mem_limit: 64m\n    pids_limit: 200\n    security_opt:\n      - no-new-privileges:true\n    volumes:\n      - /srv/site:/var/www/html\n";
+        let rep3 = inspect_compose_security(custom_bind);
+        assert!(rep3.blockers.is_empty() && !rep3.stateless, "{rep3:?}");
     }
 }

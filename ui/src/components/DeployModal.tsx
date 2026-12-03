@@ -6,20 +6,23 @@ import { useUi } from "./UiKit";
 
 interface Props {
   initialStack?: StackInfo | null;
+  initialTemplate?: AppTemplate | null;
   onClose: () => void;
   onDeployed: () => void;
 }
 
-export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
-  const { t } = useT();
+export function DeployModal({ initialStack, initialTemplate, onClose, onDeployed }: Props) {
+  const { lang, t } = useT();
   const ui = useUi();
   const [tab, setTab] = useState<"templates" | "run" | "compose">(
-    initialStack ? "compose" : "templates"
+    initialStack || initialTemplate ? "compose" : "templates"
   );
   const [templates, setTemplates] = useState<AppTemplate[]>([]);
-  const [name, setName] = useState(initialStack?.name ?? "");
-  const [composeYml, setComposeYml] = useState(initialStack?.compose_yml ?? "");
-  const [envText, setEnvText] = useState(initialStack?.env_text ?? "");
+  const [name, setName] = useState(initialStack?.name ?? initialTemplate?.id ?? "");
+  const [composeYml, setComposeYml] = useState(
+    initialStack?.compose_yml ?? initialTemplate?.compose_yml ?? ""
+  );
+  const [envText, setEnvText] = useState(initialStack?.env_text ?? initialTemplate?.env_text ?? "");
   const [runCmd, setRunCmd] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -124,12 +127,17 @@ export function DeployModal({ initialStack, onClose, onDeployed }: Props) {
                   class="rounded-xl border border-zinc-800 bg-zinc-950/60 hover:border-emerald-500/50 hover:bg-zinc-900 p-4 text-left transition cursor-pointer space-y-1.5"
                 >
                   <div class="flex items-center justify-between gap-2">
-                    <span class="text-sm font-semibold text-zinc-100">{tpl.name}</span>
+                    <span class="text-sm font-semibold text-zinc-100">
+                      <span class="mr-1.5">{tpl.icon}</span>
+                      {tpl.name}
+                    </span>
                     <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
                       ~{tpl.ram_hint}
                     </span>
                   </div>
-                  <p class="text-xs text-zinc-400 leading-relaxed">{tpl.description}</p>
+                  <p class="text-xs text-zinc-400 leading-relaxed">
+                    {lang === "en" ? tpl.description_en : tpl.description}
+                  </p>
                 </button>
               ))}
             </div>

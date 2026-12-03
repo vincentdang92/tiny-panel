@@ -37,6 +37,7 @@ export interface HostInfo {
   kernel: string | null;
   cpu_count: number | null;
   version: string;
+  mode?: string;
 }
 
 export interface ContainerView {
@@ -187,14 +188,66 @@ export interface DomainsResponse {
   domains: DomainRecord[];
 }
 
+export type AppCategory = "website" | "automation" | "tools" | "dev" | "database";
+
 export interface AppTemplate {
   id: string;
   name: string;
+  category: AppCategory;
+  icon: string;
   description: string;
+  description_en: string;
   default_port: number;
+  service: string;
   ram_hint: string;
+  web: boolean;
   compose_yml: string;
   env_text: string;
+}
+
+export interface QuickDeployRequest {
+  template: string;
+  name?: string;
+  domain?: string;
+  force_dns?: boolean;
+}
+
+export interface QuickDeployResult {
+  stack: string;
+  template: string;
+  container: string | null;
+  url: string | null;
+  local_port: number;
+  domain_error: string | null;
+}
+
+export interface ChatMsg {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export type PlannedAction =
+  | { type: "deploy_template"; template: string; name?: string | null; domain?: string | null }
+  | { type: "container_action"; container: string; action: string }
+  | { type: "attach_domain"; domain: string; container: string; port: number }
+  | { type: "clean_docker" }
+  | { type: "diagnose"; container: string };
+
+export interface PlanItem {
+  action: PlannedAction;
+  summary: string;
+}
+
+export interface ChatReply {
+  reply: string;
+  actions: PlanItem[];
+  fallback: boolean;
+}
+
+export interface ActionResult {
+  summary: string;
+  ok: boolean;
+  message: string;
 }
 
 export interface StackInfo {

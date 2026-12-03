@@ -2,6 +2,7 @@
 
 mod ai;
 mod alerts;
+mod assistant;
 mod auth;
 mod caddy;
 mod cli;

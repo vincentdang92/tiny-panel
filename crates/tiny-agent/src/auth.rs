@@ -149,6 +149,13 @@ pub fn new_api_token() -> Result<(String, String, String)> {
     Ok((raw, prefix, hash))
 }
 
+/// Validates that an API/MCP token matches the expected `tp_<alphanumeric>` shape.
+pub fn is_valid_tp_token_shape(tok: &str) -> bool {
+    tok.starts_with("tp_")
+        && (23..=128).contains(&tok.len())
+        && tok[3..].bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
     let tok = raw

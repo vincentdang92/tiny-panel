@@ -65,6 +65,36 @@ pub enum Command {
     },
     /// Chạy MCP server (JSON-RPC 2.0 qua stdin/stdout — dùng với SSH cho AI Agent)
     Mcp,
+    /// Cấu hình HTTPS domain riêng cho Web UI & Magic MCP URL (sslip.io hoặc tên miền riêng)
+    PanelDomain {
+        /// Tự động bật HTTPS với tên miền ngẫu nhiên `tp-<hex>.<ip>.sslip.io`
+        #[arg(long)]
+        auto: bool,
+        /// Gắn tên miền riêng (VD: panel.tenmiencuaban.com)
+        #[arg(long)]
+        domain: Option<String>,
+        /// Bỏ qua kiểm tra IP DNS (dùng khi qua Cloudflare Proxy)
+        #[arg(long)]
+        force: bool,
+        /// Tắt HTTPS domain của panel
+        #[arg(long)]
+        off: bool,
+        /// Chỉ hiển thị HTTPS domain hiện tại (không thay đổi)
+        #[arg(long)]
+        show: bool,
+        /// Chỉ in mỗi domain ra stdout (dùng cho script cài đặt)
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Tạo Magic MCP URL không cần SSH (in sẵn JSON cho Antigravity / Cursor / Claude / n8n)
+    McpSetup {
+        /// Quyền của token: read, deploy hoặc admin
+        #[arg(long, default_value = "admin")]
+        scope: String,
+        /// Số ngày hết hạn token (mặc định: 90, 0 = không hết hạn)
+        #[arg(long, default_value_t = 90)]
+        days: u32,
+    },
     /// Đặt lại mật khẩu admin (huỷ mọi phiên đăng nhập)
     ResetPassword {
         /// Đổi luôn tên đăng nhập

@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -47,7 +47,9 @@ pub struct AppState {
     pub docker: DockerService,
     pub db: Db,
     pub limiter: Arc<RateLimiter>,
-    pub allowed_hosts: Arc<Vec<String>>,
+    pub allowed_hosts: Arc<std::sync::RwLock<Vec<String>>>,
+    pub base_bind: SocketAddr,
+    pub extra_hosts: Vec<String>,
     pub data_dir: Arc<PathBuf>,
     pub secure_cookie: bool,
     pub mode: Arc<std::sync::RwLock<String>>,
@@ -57,6 +59,23 @@ pub struct AppState {
 impl AppState {
     pub fn current_mode(&self) -> String {
         self.mode.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn rebuild_allowed_hosts(&self) {
+        let mut extra = self.extra_hosts.clone();
+        if let Ok(Some(pd)) = caddy::get_panel_domain(&self.db) {
+            extra.push(pd);
+        }
+        let next = allowed_hosts(self.base_bind, extra);
+        *self
+            .allowed_hosts
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = next;
+    }
+
+    pub fn is_host_allowed(&self, host: Option<&str>, origin: Option<&str>) -> bool {
+        let hosts = self.allowed_hosts.read().unwrap_or_else(|p| p.into_inner());
+        guard::is_allowed(host, origin, &hosts)
     }
 }
 
@@ -150,6 +169,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/settings/alerts/test", post(test_alerts_settings))
         .route("/api/settings/mode", axum::routing::put(put_mode_setting))
+        .route(
+            "/api/settings/panel-domain",
+            get(get_panel_domain)
+                .post(set_panel_domain)
+                .delete(delete_panel_domain),
+        )
         .route("/api/alerts", get(list_alerts))
         .route("/api/clean/preview", get(clean_preview))
         .route("/api/clean/run", post(clean_run))
@@ -210,7 +235,17 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/status", get(auth_status))
         .route(
             "/api/mcp",
-            post(mcp_http).layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
+            post(mcp_http)
+                .get(mcp_method_not_allowed)
+                .delete(mcp_delete_session)
+                .layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
+        .route(
+            "/api/mcp/{token}",
+            post(mcp_http_with_token)
+                .get(mcp_method_not_allowed)
+                .delete(mcp_delete_session)
+                .layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
         )
         .merge(protected)
         .fallback(ui::serve_asset)
@@ -222,13 +257,56 @@ async fn guard_layer(State(st): State<AppState>, req: Request, next: Next) -> Re
     let headers = req.headers();
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    let mcp_bearer = req.uri().path() == "/api/mcp"
+    let path = req.uri().path();
+    let mcp_bearer = path == "/api/mcp"
         && origin.is_none()
-        && auth::bearer_token(headers).is_some_and(|t| t.starts_with("tp_"));
-    if !mcp_bearer && !guard::is_allowed(host, origin, &st.allowed_hosts) {
+        && auth::bearer_token(headers).is_some_and(|t| auth::is_valid_tp_token_shape(&t));
+    let mcp_path_token = path
+        .strip_prefix("/api/mcp/")
+        .is_some_and(|t| !t.contains('/') && auth::is_valid_tp_token_shape(t))
+        && origin.is_none();
+    if !mcp_bearer && !mcp_path_token && !st.is_host_allowed(host, origin) {
         return ApiError::new(StatusCode::FORBIDDEN, "Host/Origin không được phép").into_response();
     }
     next.run(req).await
+}
+
+/// Resolves client IP while preventing header spoofing from non-loopback peers.
+/// Forwarded IP headers are honored only when connected via the local Caddy proxy (`127.0.0.1` / `::1`).
+fn real_client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    if !peer.ip().is_loopback() {
+        return peer.ip();
+    }
+    if let Some(val) = headers
+        .get("x-real-client-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return val;
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(ip) = xff
+            .split(',')
+            .next_back()
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+    }
+    peer.ip()
+}
+
+fn is_https_request(peer: SocketAddr, headers: &HeaderMap, base_secure: bool) -> bool {
+    if base_secure {
+        return true;
+    }
+    if !peer.ip().is_loopback() {
+        return false;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
 }
 
 fn unauthorized() -> Response {
@@ -281,7 +359,8 @@ async fn login(
     headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
-    let ip = peer.ip();
+    let ip = real_client_ip(peer, &headers);
+    let secure_cookie = is_https_request(peer, &headers, st.secure_cookie);
     if let Err(wait) = st.limiter.check(ip) {
         let mins = wait.as_secs().div_ceil(60).max(1);
         return Err(ApiError::new(
@@ -341,7 +420,7 @@ async fn login(
     Ok((
         [(
             header::SET_COOKIE,
-            auth::session_cookie(&token, st.secure_cookie),
+            auth::session_cookie(&token, secure_cookie),
         )],
         Json(json!({ "ok": true })),
     )
@@ -361,15 +440,18 @@ async fn auth_status(
 
 async fn logout(
     State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension(SessionId(hash)): Extension<SessionId>,
 ) -> Result<Response, ApiError> {
+    let secure_cookie = is_https_request(peer, &headers, st.secure_cookie);
     st.db.delete_session(&hash)?;
     st.db
         .audit_best_effort(&current_actor(&st), "logout", None, None);
     Ok((
         [(
             header::SET_COOKIE,
-            auth::clear_session_cookie(st.secure_cookie),
+            auth::clear_session_cookie(secure_cookie),
         )],
         Json(json!({ "ok": true })),
     )
@@ -961,6 +1043,115 @@ async fn put_mode_setting(
         "ok": true,
         "mode": next,
         "caddy_running": caddy_running,
+    })))
+}
+
+async fn get_panel_domain(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let panel_domain = caddy::get_panel_domain(&st.db)?;
+    let caddy_running = caddy::is_running(caddy::DEFAULT_ADMIN_URL).await;
+    let public_ip = caddy::vps_public_ipv4().await.map(|ip| ip.to_string());
+    Ok(Json(json!({
+        "panel_domain": panel_domain,
+        "caddy_running": caddy_running,
+        "mode": st.current_mode(),
+        "public_ip": public_ip,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SetPanelDomainRequest {
+    #[serde(default)]
+    auto: bool,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn set_panel_domain(
+    State(st): State<AppState>,
+    Json(body): Json<SetPanelDomainRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let caddy_running = caddy::is_running(caddy::DEFAULT_ADMIN_URL).await;
+    if st.current_mode() != "standalone" {
+        if caddy_running {
+            st.db
+                .set_setting(commands::MODE_SETTING_KEY, "standalone")?;
+            *st.mode.write().unwrap_or_else(|p| p.into_inner()) = "standalone".to_string();
+        } else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Cần chế độ Standalone và Caddy đang chạy (127.0.0.1:2019) để bật Auto-HTTPS",
+            ));
+        }
+    }
+
+    let port = match st.base_bind.port() {
+        0 => 7878,
+        p => p,
+    };
+    let upstream = format!("127.0.0.1:{port}");
+    let panel_domain = if body.auto {
+        caddy::enable_auto_panel_domain(
+            caddy::DEFAULT_ADMIN_URL,
+            &st.db,
+            &st.docker,
+            Some(&upstream),
+        )
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        let raw = body.domain.as_deref().unwrap_or("").trim();
+        if raw.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Hãy nhập tên miền hoặc bật Auto-HTTPS (sslip.io)",
+            ));
+        }
+        caddy::set_panel_domain(
+            caddy::DEFAULT_ADMIN_URL,
+            &st.db,
+            &st.docker,
+            Some(raw),
+            Some(&upstream),
+            body.force,
+        )
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?
+        .unwrap_or_default()
+    };
+
+    st.rebuild_allowed_hosts();
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "panel_domain_set",
+        Some(&panel_domain),
+        None,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "panel_domain": panel_domain,
+        "mode": st.current_mode(),
+    })))
+}
+
+async fn delete_panel_domain(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    caddy::set_panel_domain(
+        caddy::DEFAULT_ADMIN_URL,
+        &st.db,
+        &st.docker,
+        None,
+        None,
+        false,
+    )
+    .await
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.rebuild_allowed_hosts();
+    st.db
+        .audit_best_effort(&current_actor(&st), "panel_domain_removed", None, None);
+    Ok(Json(json!({
+        "ok": true,
+        "panel_domain": null,
     })))
 }
 
@@ -1671,16 +1862,131 @@ async fn deploy_source_http(
     Ok(Json(res))
 }
 
+fn check_mcp_request_safety(peer: SocketAddr, headers: &HeaderMap) -> Option<Response> {
+    let cross_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"));
+    if headers.contains_key(header::ORIGIN) || cross_site {
+        return Some(with_mcp_security_headers(
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Trình duyệt cross-origin không được phép",
+            )
+            .into_response(),
+        ));
+    }
+    if peer.ip().is_loopback() {
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+        {
+            if !proto.trim().eq_ignore_ascii_case("https") {
+                return Some(with_mcp_security_headers(
+                    ApiError::new(StatusCode::FORBIDDEN, "Yêu cầu HTTPS cho MCP endpoint")
+                        .into_response(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn with_mcp_security_headers(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn mcp_method_not_allowed(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(err) = check_mcp_request_safety(peer, &headers) {
+        return err;
+    }
+    let mut resp = (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST")],
+        Json(json!({ "error": "Stateless Streamable HTTP: hãy gửi JSON-RPC qua POST" })),
+    )
+        .into_response();
+    resp = with_mcp_security_headers(resp);
+    resp
+}
+
+async fn mcp_delete_session(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(err) = check_mcp_request_safety(peer, &headers) {
+        return err;
+    }
+    with_mcp_security_headers(StatusCode::NO_CONTENT.into_response())
+}
+
 async fn mcp_http(
     State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Response, ApiError> {
-    let (scope, actor) = if let Some(tok) = auth::bearer_token(&headers) {
+    mcp_http_inner(st, peer, headers, None, payload).await
+}
+
+async fn mcp_http_with_token(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(path_token): Path<String>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    mcp_http_inner(st, peer, headers, Some(path_token), payload).await
+}
+
+async fn mcp_http_inner(
+    st: AppState,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    path_token: Option<String>,
+    payload: Value,
+) -> Result<Response, ApiError> {
+    if let Some(err) = check_mcp_request_safety(peer, &headers) {
+        return Ok(err);
+    }
+
+    let ip = real_client_ip(peer, &headers);
+    if let Err(wait) = st.limiter.check(ip) {
+        let mins = wait.as_secs().div_ceil(60).max(1);
+        return Ok(with_mcp_security_headers(
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Xác thực MCP sai quá nhiều lần. Thử lại sau {mins} phút"),
+            )
+            .into_response(),
+        ));
+    }
+
+    let supplied_tok = path_token.or_else(|| auth::bearer_token(&headers));
+    let (scope, actor) = if let Some(tok) = supplied_tok {
+        if !auth::is_valid_tp_token_shape(&tok) {
+            st.limiter.record_failure(ip);
+            return Ok(with_mcp_security_headers(unauthorized()));
+        }
         let hash = sha256_hex(tok.as_bytes());
         let Some(rec) = st.db.verify_api_token(&hash, now_unix())? else {
-            return Ok(unauthorized());
+            st.limiter.record_failure(ip);
+            return Ok(with_mcp_security_headers(unauthorized()));
         };
+        st.limiter.record_success(ip);
         let scope = rec
             .scope
             .parse::<TokenScope>()
@@ -1689,11 +1995,14 @@ async fn mcp_http(
     } else if let Some(tok) = auth::cookie_value(&headers, SESSION_COOKIE) {
         let hash = sha256_hex(tok.as_bytes());
         if !st.db.session_valid(&hash, now_unix())? {
-            return Ok(unauthorized());
+            st.limiter.record_failure(ip);
+            return Ok(with_mcp_security_headers(unauthorized()));
         }
+        st.limiter.record_success(ip);
         (TokenScope::Admin, current_actor(&st))
     } else {
-        return Ok(unauthorized());
+        st.limiter.record_failure(ip);
+        return Ok(with_mcp_security_headers(unauthorized()));
     };
 
     let ctx = McpContext {
@@ -1707,10 +2016,11 @@ async fn mcp_http(
         actor,
     };
 
-    match mcp::handle_rpc(&ctx, payload).await {
-        Some(resp) => Ok(Json(resp).into_response()),
-        None => Ok(StatusCode::ACCEPTED.into_response()),
-    }
+    let resp = match mcp::handle_rpc(&ctx, payload).await {
+        Some(body) => Json(body).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    };
+    Ok(with_mcp_security_headers(resp))
 }
 
 // ---- startup ----
@@ -1779,12 +2089,18 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
         docker,
         db,
         limiter: Arc::new(RateLimiter::default()),
-        allowed_hosts: Arc::new(allowed_hosts(bind, opts.allow_hosts)),
+        allowed_hosts: Arc::new(std::sync::RwLock::new(allowed_hosts(
+            bind,
+            opts.allow_hosts.clone(),
+        ))),
+        base_bind: bind,
+        extra_hosts: opts.allow_hosts,
         data_dir: Arc::new(opts.data_dir),
         secure_cookie: opts.secure_cookie,
         mode: Arc::new(std::sync::RwLock::new(initial_mode)),
         learner,
     };
+    state.rebuild_allowed_hosts();
 
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -1816,12 +2132,15 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         db.set_admin("admin", &auth::hash_password(PASSWORD).unwrap())
             .unwrap();
+        let bind: SocketAddr = "127.0.0.1:7878".parse().unwrap();
         AppState {
             metrics: Arc::new(MetricsStore::default()),
             docker: DockerService::unavailable("test"),
             db,
             limiter: Arc::new(RateLimiter::default()),
-            allowed_hosts: Arc::new(allowed_hosts("127.0.0.1:7878".parse().unwrap(), vec![])),
+            allowed_hosts: Arc::new(std::sync::RwLock::new(allowed_hosts(bind, vec![]))),
+            base_bind: bind,
+            extra_hosts: vec![],
             data_dir: Arc::new(std::env::temp_dir()),
             secure_cookie: false,
             mode: Arc::new(std::sync::RwLock::new("sidecar".to_string())),
@@ -2506,5 +2825,250 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn panel_domain_updates_host_guard_and_enforces_https_mcp() {
+        let state = test_state();
+        let (raw_tok, _, _) = {
+            let (raw, prefix, hash) = auth::new_api_token().unwrap();
+            state
+                .db
+                .create_api_token("magic", &prefix, &hash, "admin", None)
+                .unwrap();
+            (raw, prefix, hash)
+        };
+        let panel_host = "tp-deadbeef.1-2-3-4.sslip.io";
+        state
+            .db
+            .set_setting(caddy::PANEL_DOMAIN_KEY, panel_host)
+            .unwrap();
+        state.rebuild_allowed_hosts();
+
+        let app = router(state);
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let remote_peer: SocketAddr = "203.0.113.99:50000".parse().unwrap();
+
+        // 1. Dynamic host guard allows panel_host and blocks unknown Host.
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .header(header::HOST, panel_host)
+                .extension(ConnectInfo(loopback))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/health")
+                .header(header::HOST, "evil.attacker.example")
+                .extension(ConnectInfo(loopback))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 2. HTTPS forwarded proto via loopback sets Secure on session cookie.
+        let (status, headers, _) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header("x-real-client-ip", "198.51.100.42")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(
+                    json!({ "username": "admin", "password": PASSWORD }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .ends_with("; Secure"));
+
+        // 3. Direct non-loopback peer cannot spoof X-Real-Client-Ip or X-Forwarded-Proto.
+        let mut spoofed_headers = HeaderMap::new();
+        spoofed_headers.insert(
+            "x-real-client-ip",
+            HeaderValue::from_static("198.51.100.77"),
+        );
+        spoofed_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_eq!(
+            real_client_ip(remote_peer, &spoofed_headers),
+            remote_peer.ip()
+        );
+        assert!(!is_https_request(remote_peer, &spoofed_headers, false));
+        assert_eq!(
+            real_client_ip(loopback, &spoofed_headers),
+            "198.51.100.77".parse::<IpAddr>().unwrap()
+        );
+        assert!(is_https_request(loopback, &spoofed_headers, false));
+
+        // 4. GET returns 405 Allow: POST, DELETE returns 204, security headers set.
+        let (status, headers, _) = send(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/mcp/{raw_tok}"))
+                .header(header::HOST, panel_host)
+                .extension(ConnectInfo(loopback))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers[header::ALLOW], "POST");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/mcp/{raw_tok}"))
+                .header(header::HOST, panel_host)
+                .extension(ConnectInfo(loopback))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // 5. Cross-origin / Sec-Fetch-Site: cross-site / plain-HTTP proxy requests rejected 403.
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/mcp/{raw_tok}"))
+                .header(header::HOST, panel_host)
+                .header(header::ORIGIN, "https://evil.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/mcp/{raw_tok}"))
+                .header(header::HOST, panel_host)
+                .header("sec-fetch-site", "cross-site")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/mcp/{raw_tok}"))
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "http")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 6. Valid Magic MCP URL over HTTPS negotiates Streamable HTTP 2025-03-26.
+        let (status, headers, init) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/mcp/{raw_tok}"))
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header("x-real-client-ip", "203.0.113.10")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": { "protocolVersion": "2025-03-26" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+
+        // 7. Rate limiter locks brute-forced MCP tokens per real client IP without affecting others.
+        let bad_tok = "tp_WrongToken0000000000000000000000";
+        for _ in 0..5 {
+            let (status, _, _) = send(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/mcp/{bad_tok}"))
+                    .header(header::HOST, panel_host)
+                    .header("x-forwarded-proto", "https")
+                    .header("x-real-client-ip", "198.51.100.88")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .extension(ConnectInfo(loopback))
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/mcp/{raw_tok}"))
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header("x-real-client-ip", "198.51.100.88")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/mcp/{raw_tok}"))
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header("x-real-client-ip", "203.0.113.10")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

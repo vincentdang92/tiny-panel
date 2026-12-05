@@ -16,6 +16,7 @@ use tiny_core::redact::redact_text;
 
 use crate::ai;
 use crate::docker::DockerService;
+use crate::learn::IncidentTracker;
 use crate::metrics::MetricsStore;
 use crate::store::Db;
 
@@ -356,11 +357,16 @@ pub async fn send_test(db: &Db) -> Result<()> {
     Ok(())
 }
 
-pub fn spawn_watchers(db: Db, docker: DockerService, metrics: Arc<MetricsStore>) {
+pub fn spawn_watchers(
+    db: Db,
+    docker: DockerService,
+    metrics: Arc<MetricsStore>,
+    learner: IncidentTracker,
+) {
     let db_ev = db.clone();
     let docker_ev = docker.clone();
     tokio::spawn(async move {
-        docker_events_loop(db_ev, docker_ev).await;
+        docker_events_loop(db_ev, docker_ev, learner).await;
     });
 
     tokio::spawn(async move {
@@ -368,7 +374,7 @@ pub fn spawn_watchers(db: Db, docker: DockerService, metrics: Arc<MetricsStore>)
     });
 }
 
-async fn docker_events_loop(db: Db, docker: DockerService) {
+async fn docker_events_loop(db: Db, docker: DockerService, learner: IncidentTracker) {
     let mut cooldown = Cooldown::default();
     let mut restarts = RestartTracker::default();
 
@@ -404,7 +410,8 @@ async fn docker_events_loop(db: Db, docker: DockerService) {
                 }
                 "oom" => {
                     if cooldown.allow_at(&format!("oom:{name}"), Instant::now()) {
-                        handle_container_crash(&db, &docker, &id, &name, Some(137), true).await;
+                        handle_container_crash(&db, &docker, &learner, &id, &name, Some(137), true)
+                            .await;
                     }
                 }
                 "die" => {
@@ -414,7 +421,10 @@ async fn docker_events_loop(db: Db, docker: DockerService) {
                         continue;
                     }
                     if cooldown.allow_at(&format!("die:{name}"), Instant::now()) {
-                        handle_container_crash(&db, &docker, &id, &name, exit_code, false).await;
+                        handle_container_crash(
+                            &db, &docker, &learner, &id, &name, exit_code, false,
+                        )
+                        .await;
                     }
                 }
                 _ => {}
@@ -427,6 +437,7 @@ async fn docker_events_loop(db: Db, docker: DockerService) {
 async fn handle_container_crash(
     db: &Db,
     docker: &DockerService,
+    learner: &IncidentTracker,
     id: &str,
     name: &str,
     exit_code: Option<i64>,
@@ -445,28 +456,66 @@ async fn handle_container_crash(
         msg.push_str(&format!("\n• {hint}"));
     }
 
-    if cfg.ai_on_crash {
-        if let Ok(Some(ai_cfg)) = ai::load_config(db) {
-            if !ai_cfg.provider.needs_key()
-                || ai_cfg.api_key.as_deref().is_some_and(|k| !k.is_empty())
-            {
-                if let Ok(ctx) = docker.diagnostic_context(id).await {
-                    if let Ok(Ok(reply)) =
-                        tokio::time::timeout(Duration::from_secs(25), ai::diagnose(&ai_cfg, &ctx))
-                            .await
-                    {
-                        let _ = db.save_diagnosis(
-                            id,
-                            &ctx.container,
-                            ai_cfg.provider.as_str(),
-                            &ai_cfg.model,
-                            ctx.exit_code,
-                            ctx.oom_killed,
-                            &reply,
-                        );
-                        msg.push_str(&format!("\n\n🩺 Bác sĩ AI:\n{reply}"));
-                    }
+    if let Ok(ctx) = docker.diagnostic_context(id).await {
+        learner.record_incident_from_ctx(&ctx);
+
+        if cfg.ai_on_crash {
+            let query = format!(
+                "{} {} {}",
+                ctx.image,
+                ctx.exit_code.unwrap_or_default(),
+                ctx.log.tail.join(" ")
+            );
+            let learned_hits: Vec<tiny_core::kb::LearnedHit> = db
+                .search_kb_learned(&query, Some(&ctx.image), 2)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| tiny_core::kb::LearnedHit {
+                    title: r.title,
+                    symptom: r.symptom,
+                    solution: r.solution,
+                    verified_count: r.verified_count,
+                })
+                .collect();
+
+            let usable_ai = ai::load_config(db).ok().flatten().filter(|c| {
+                !c.provider.needs_key() || c.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            });
+
+            if let Some(ai_cfg) = usable_ai {
+                let rag =
+                    tiny_core::kb::micro_rag_block(&query, Some(&ctx.image), &learned_hits, "vi");
+                if let Ok(Ok(reply)) = tokio::time::timeout(
+                    Duration::from_secs(25),
+                    ai::diagnose_with_rag(&ai_cfg, &ctx, &rag, "vi"),
+                )
+                .await
+                {
+                    let _ = db.save_diagnosis(
+                        id,
+                        &ctx.container,
+                        ai_cfg.provider.as_str(),
+                        &ai_cfg.model,
+                        ctx.exit_code,
+                        ctx.oom_killed,
+                        &reply,
+                    );
+                    msg.push_str(&format!("\n\n🩺 Bác sĩ AI:\n{reply}"));
                 }
+            } else {
+                let local_diag = tiny_core::kb::format_local_diagnosis(&ctx, "vi", &learned_hits);
+                let _ = db.save_diagnosis(
+                    id,
+                    &ctx.container,
+                    "local-kb",
+                    "offline-v1",
+                    ctx.exit_code,
+                    ctx.oom_killed,
+                    &local_diag,
+                );
+                msg.push_str(&format!(
+                    "\n\n📖 Chẩn đoán nhanh (Offline KB):\n{local_diag}"
+                ));
             }
         }
     }

@@ -1314,6 +1314,8 @@ pub struct QuickDeployRequest {
     pub domain: Option<String>,
     #[serde(default)]
     pub force_dns: bool,
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1325,6 +1327,7 @@ pub struct QuickDeployResult {
     pub url: Option<String>,
     pub local_port: u16,
     pub domain_error: Option<String>,
+    pub playbook: Option<tiny_core::kb::KbPlaybookView>,
 }
 
 async fn find_service_container(
@@ -1426,6 +1429,8 @@ pub async fn quick_deploy(
         }
     }
 
+    let playbook = tiny_core::kb::playbook_view(def.id, req.lang.as_deref().unwrap_or("vi"));
+
     Ok(QuickDeployResult {
         stack,
         template: def.id.to_string(),
@@ -1433,6 +1438,7 @@ pub async fn quick_deploy(
         url,
         local_port: ports[0],
         domain_error,
+        playbook,
     })
 }
 

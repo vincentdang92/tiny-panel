@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  CheckCircle2,
   Copy,
   Download,
   ExternalLink,
@@ -16,6 +17,7 @@ import {
   Square,
   Stethoscope,
   Terminal,
+  ThumbsUp,
   Trash2,
 } from "lucide-preact";
 import {
@@ -877,11 +879,13 @@ function DoctorPanel({
   onOpenAiSettings: () => void;
 }) {
   const { t } = useT();
+  const ui = useUi();
   const [preview, setPreview] = useState<DiagnosePreview | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const [history, setHistory] = useState<DiagnosisRecord[]>([]);
   const [running, setRunning] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [savedIds, setSavedIds] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
     api<DiagnosePreview>(`/api/containers/${encodeURIComponent(id)}/diagnose/preview`)
@@ -899,15 +903,39 @@ function DoctorPanel({
     setRunning(true);
     setErr(null);
     try {
-      const rec = await api<DiagnosisRecord>(`/api/containers/${encodeURIComponent(id)}/diagnose`, {
-        method: "POST",
-      });
+      const rec = await api<DiagnosisRecord>(
+        `/api/containers/${encodeURIComponent(id)}/diagnose?lang=${lang}`,
+        {
+          method: "POST",
+        }
+      );
       setHistory((prev) => [rec, ...prev]);
       setShowPreview(false);
     } catch (e) {
       setErr(e instanceof ApiErr ? e.message : "Error");
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function rememberFix(rec: DiagnosisRecord) {
+    if (savedIds[rec.id]) return;
+    try {
+      await api("/api/kb/learned", {
+        method: "POST",
+        body: JSON.stringify({
+          title: `Fix ${rec.container_name}${rec.exit_code != null ? ` (exit ${rec.exit_code})` : ""}`,
+          app_hint: rec.container_name,
+          symptom: `exit=${rec.exit_code ?? "-"} oom=${rec.oom_killed}`,
+          solution: rec.diagnosis,
+          source: "doctor_feedback",
+          fingerprint: `doctor:${rec.container_name}:${rec.exit_code ?? 0}:${rec.id}`,
+        }),
+      });
+      setSavedIds((prev) => ({ ...prev, [rec.id]: true }));
+      ui.toast("ok", t.kbSavedOk);
+    } catch (e) {
+      ui.toast("err", e instanceof ApiErr ? e.message : "Error");
     }
   }
 
@@ -966,10 +994,10 @@ function DoctorPanel({
       ) : (
         <div class="space-y-3">
           {history.map((rec) => (
-            <div key={rec.id} class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-2">
+            <div key={rec.id} class="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-2.5">
               <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 border-b border-zinc-800 pb-2">
                 <span class="font-mono text-emerald-400">
-                  {rec.provider} · {rec.model}
+                  {rec.provider === "local-kb" ? `⚡ ${t.offlineKbBadge}` : `${rec.provider} · ${rec.model}`}
                 </span>
                 <span>
                   {formatTime(rec.ts, lang)}
@@ -980,6 +1008,21 @@ function DoctorPanel({
               <pre class="whitespace-pre-wrap text-xs leading-relaxed text-zinc-200 font-sans">
                 {rec.diagnosis}
               </pre>
+              <div class="flex items-center justify-end pt-1">
+                <button
+                  type="button"
+                  disabled={savedIds[rec.id]}
+                  onClick={() => rememberFix(rec)}
+                  class={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] border transition cursor-pointer ${
+                    savedIds[rec.id]
+                      ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                      : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-emerald-500/40 hover:text-emerald-300"
+                  }`}
+                >
+                  {savedIds[rec.id] ? <CheckCircle2 size={12} /> : <ThumbsUp size={12} />}
+                  {savedIds[rec.id] ? t.savedFixDone : t.saveFixBtn}
+                </button>
+              </div>
             </div>
           ))}
         </div>

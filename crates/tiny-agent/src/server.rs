@@ -31,10 +31,12 @@ use crate::docker::{
     DockerService, LogLine,
 };
 use crate::guard;
+use crate::learn::IncidentTracker;
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
 use crate::stacks::{self, AppTemplate, DeployStackRequest, StackInfo};
 use crate::store::{
     now_unix, AlertRecord, AuditCheck, AuditEntry, Db, DiagnosisRecord, DomainRecord,
+    LearnedKbInput, LearnedKbRecord,
 };
 use crate::ui;
 
@@ -48,6 +50,7 @@ pub struct AppState {
     pub data_dir: Arc<PathBuf>,
     pub secure_cookie: bool,
     pub mode: Arc<std::sync::RwLock<String>>,
+    pub learner: IncidentTracker,
 }
 
 impl AppState {
@@ -164,6 +167,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/stacks/quick", post(quick_deploy))
         .route("/api/chat", post(chat))
         .route("/api/chat/execute", post(chat_execute))
+        .route("/api/kb", get(get_kb))
+        .route("/api/kb/learned", post(add_kb_learned))
+        .route(
+            "/api/kb/learned/{id}",
+            axum::routing::put(update_kb_learned).delete(delete_kb_learned),
+        )
         .route("/api/stacks", get(list_stacks).post(deploy_stack))
         .route("/api/stacks/{name}", axum::routing::delete(delete_stack))
         .route(
@@ -584,26 +593,61 @@ async fn diagnose_preview(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct LangQuery {
+    #[serde(default)]
+    lang: Option<String>,
+}
+
 async fn diagnose_run(
     State(st): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
 ) -> Result<Json<DiagnosisRecord>, ApiError> {
-    let cfg = ai::load_config(&st.db)?.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Chưa cấu hình AI. Vào Cài đặt AI để nhập API Key.",
-        )
-    })?;
+    let lang = assistant::norm_lang(q.lang.as_deref());
     let ctx = st.docker.diagnostic_context(&id).await?;
-    let reply = ai::diagnose(&cfg, &ctx)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let _ = ai::mark_consent(&st.db);
+    st.learner.record_incident_from_ctx(&ctx);
+
+    let query = format!(
+        "{} {} {}",
+        ctx.image,
+        ctx.exit_code.unwrap_or_default(),
+        ctx.log.tail.join(" ")
+    );
+    let learned_hits: Vec<tiny_core::kb::LearnedHit> = st
+        .db
+        .search_kb_learned(&query, Some(&ctx.image), 2)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| tiny_core::kb::LearnedHit {
+            title: r.title,
+            symptom: r.symptom,
+            solution: r.solution,
+            verified_count: r.verified_count,
+        })
+        .collect();
+
+    let usable_ai = ai::load_config(&st.db)?.filter(|c| {
+        !c.provider.needs_key() || c.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+    });
+
+    let (provider_name, model_name, reply) = if let Some(cfg) = usable_ai {
+        let rag = tiny_core::kb::micro_rag_block(&query, Some(&ctx.image), &learned_hits, lang);
+        let reply = ai::diagnose_with_rag(&cfg, &ctx, &rag, lang)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let _ = ai::mark_consent(&st.db);
+        (cfg.provider.as_str().to_string(), cfg.model, reply)
+    } else {
+        let reply = tiny_core::kb::format_local_diagnosis(&ctx, lang, &learned_hits);
+        ("local-kb".to_string(), "offline-v1".to_string(), reply)
+    };
+
     let rec_id = st.db.save_diagnosis(
         &id,
         &ctx.container,
-        cfg.provider.as_str(),
-        &cfg.model,
+        &provider_name,
+        &model_name,
         ctx.exit_code,
         ctx.oom_killed,
         &reply,
@@ -612,15 +656,15 @@ async fn diagnose_run(
         &current_actor(&st),
         "container_diagnose",
         Some(&ctx.container),
-        Some(cfg.provider.as_str()),
+        Some(&provider_name),
     );
     Ok(Json(DiagnosisRecord {
         id: rec_id,
         ts: now_unix(),
         container_id: id,
         container_name: ctx.container,
-        provider: cfg.provider.as_str().to_string(),
-        model: cfg.model,
+        provider: provider_name,
+        model: model_name,
         exit_code: ctx.exit_code,
         oom_killed: ctx.oom_killed,
         diagnosis: reply,
@@ -685,11 +729,18 @@ async fn clean_run(
 ) -> Result<Json<CleanResult>, ApiError> {
     let opts = body.map(|b| b.0).unwrap_or_default();
     let res = st.docker.clean_run(opts).await?;
+    let reclaimed = tiny_core::format::human_bytes(res.reclaimed_bytes);
+    st.learner.spawn_verify_resolution(
+        st.db.clone(),
+        st.docker.clone(),
+        "*",
+        format!("Dọn rác Docker giải phóng {reclaimed} dung lượng ổ đĩa"),
+    );
     st.db.audit_best_effort(
         &current_actor(&st),
         "disk_clean",
         Some("docker"),
-        Some(&tiny_core::format::human_bytes(res.reclaimed_bytes)),
+        Some(&reclaimed),
     );
     Ok(Json(res))
 }
@@ -949,9 +1000,38 @@ async fn put_stack_config(
     Path(name): Path<String>,
     Json(body): Json<UpdateStackConfigRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let mem_note = body
+        .mem_limit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!("đặt mem_limit={m}"))
+        .unwrap_or_default();
+    let keys_note: Vec<String> = body
+        .env_items
+        .iter()
+        .map(|i| i.key.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .take(6)
+        .collect();
+    let mut parts = Vec::new();
+    if !mem_note.is_empty() {
+        parts.push(mem_note);
+    }
+    if !keys_note.is_empty() {
+        parts.push(format!("cập nhật biến .env ({})", keys_note.join(", ")));
+    }
+    let fix_desc = if parts.is_empty() {
+        "Cập nhật cấu hình stack".to_string()
+    } else {
+        format!("Cấu hình stack: {}", parts.join(", "))
+    };
+
     let output = stacks::update_stack_config(&st.data_dir, &name, body.env_items, body.mem_limit)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.learner
+        .spawn_verify_resolution(st.db.clone(), st.docker.clone(), name.clone(), fix_desc);
     st.db.audit_best_effort(
         &current_actor(&st),
         "stack_config_updated",
@@ -968,6 +1048,14 @@ async fn update_stack_images(
     let res = stacks::pull_and_update_stack(&st.data_dir, &st.docker, &name)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if res.healthy {
+        st.learner.spawn_verify_resolution(
+            st.db.clone(),
+            st.docker.clone(),
+            name.clone(),
+            "Cập nhật image Docker mới nhất cho stack",
+        );
+    }
     st.db
         .audit_best_effort(&current_actor(&st), "stack_updated", Some(&name), None);
     Ok(Json(res))
@@ -980,6 +1068,12 @@ async fn rollback_stack(
     let output = stacks::rollback_stack(&st.data_dir, &name)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.learner.spawn_verify_resolution(
+        st.db.clone(),
+        st.docker.clone(),
+        name.clone(),
+        "Hoàn tác (Rollback) stack về bản image/cấu hình ổn định trước đó",
+    );
     st.db
         .audit_best_effort(&current_actor(&st), "stack_rollback", Some(&name), None);
     Ok(Json(json!({ "ok": true, "output": output })))
@@ -1204,6 +1298,12 @@ async fn deploy_stack(
     let output = stacks::deploy_stack(&st.data_dir, body)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.learner.spawn_verify_resolution(
+        st.db.clone(),
+        st.docker.clone(),
+        name.clone(),
+        "Chỉnh sửa YAML & deploy lại stack",
+    );
     st.db
         .audit_best_effort(&current_actor(&st), "stack_deploy", Some(&name), None);
     Ok(Json(json!({ "ok": true, "output": output })))
@@ -1341,6 +1441,140 @@ async fn chat_execute(
     Ok(Json(json!({ "results": results })))
 }
 
+// ---- knowledge base & self-learning memory ----
+
+#[derive(Debug, Default, Deserialize)]
+struct KbQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    lang: Option<String>,
+}
+
+async fn get_kb(
+    State(st): State<AppState>,
+    Query(query): Query<KbQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let lang = assistant::norm_lang(query.lang.as_deref());
+    let q = query.q.as_deref().unwrap_or("").trim();
+    let static_cards = if q.is_empty() {
+        tiny_core::kb::list_static_cards(lang)
+    } else {
+        tiny_core::kb::search_static(q, lang, 25)
+    };
+    let playbooks = tiny_core::kb::list_playbook_views(lang);
+    let learned: Vec<LearnedKbRecord> = if q.is_empty() {
+        st.db.list_kb_learned(500)?
+    } else {
+        st.db.search_kb_learned(q, None, 100)?
+    };
+    let total_learned = st.db.list_kb_learned(500)?.len();
+    Ok(Json(json!({
+        "static_cards": static_cards,
+        "playbooks": playbooks,
+        "learned": learned,
+        "stats": {
+            "playbooks": tiny_core::kb::PLAYBOOKS.len(),
+            "symptoms": tiny_core::kb::SYMPTOMS.len(),
+            "learned": total_learned,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AddLearnedKbRequest {
+    title: String,
+    #[serde(default)]
+    symptom: String,
+    solution: String,
+    #[serde(default)]
+    app_hint: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    fingerprint: String,
+}
+
+async fn add_kb_learned(
+    State(st): State<AppState>,
+    Json(body): Json<AddLearnedKbRequest>,
+) -> Result<Json<LearnedKbRecord>, ApiError> {
+    let rec = st
+        .db
+        .upsert_kb_learned(&LearnedKbInput {
+            fingerprint: body.fingerprint,
+            app_hint: body.app_hint,
+            title: body.title,
+            symptom: body.symptom,
+            solution: body.solution,
+            source: body.source,
+        })
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "kb_learned_saved",
+        Some(&rec.title),
+        Some(&rec.source),
+    );
+    Ok(Json(rec))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateLearnedKbRequest {
+    title: String,
+    #[serde(default)]
+    symptom: String,
+    solution: String,
+    #[serde(default)]
+    app_hint: String,
+}
+
+async fn update_kb_learned(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateLearnedKbRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let updated = st
+        .db
+        .update_kb_learned(
+            id,
+            &body.title,
+            &body.symptom,
+            &body.solution,
+            &body.app_hint,
+        )
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !updated {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Không tìm thấy mục ghi nhớ",
+        ));
+    }
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "kb_learned_updated",
+        Some(&id.to_string()),
+        None,
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_kb_learned(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let deleted = st.db.delete_kb_learned(id)?;
+    if deleted {
+        st.db.audit_best_effort(
+            &current_actor(&st),
+            "kb_learned_deleted",
+            Some(&id.to_string()),
+            None,
+        );
+    }
+    Ok(Json(json!({ "ok": deleted })))
+}
+
 // ---- startup ----
 
 pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
@@ -1399,7 +1633,8 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
             }
         });
     }
-    alerts::spawn_watchers(db.clone(), docker.clone(), store.clone());
+    let learner = IncidentTracker::default();
+    alerts::spawn_watchers(db.clone(), docker.clone(), store.clone(), learner.clone());
 
     let state = AppState {
         metrics: store,
@@ -1410,6 +1645,7 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
         data_dir: Arc::new(opts.data_dir),
         secure_cookie: opts.secure_cookie,
         mode: Arc::new(std::sync::RwLock::new(initial_mode)),
+        learner,
     };
 
     let listener = tokio::net::TcpListener::bind(bind)
@@ -1451,6 +1687,7 @@ mod tests {
             data_dir: Arc::new(std::env::temp_dir()),
             secure_cookie: false,
             mode: Arc::new(std::sync::RwLock::new("sidecar".to_string())),
+            learner: IncidentTracker::default(),
         }
     }
 
@@ -1880,5 +2117,129 @@ mod tests {
         assert!(h.contains(&"10.0.0.5".to_string()));
         assert!(h.contains(&"panel.example.com".to_string()));
         assert!(h.contains(&"127.0.0.1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn kb_and_offline_chat_endpoints_work() {
+        let app = router(test_state());
+        let cookie = login(&app).await;
+
+        let (status, _, kb) = send(
+            &app,
+            req("GET", "/api/kb?lang=vi")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(kb["stats"]["playbooks"], 18);
+        assert!(kb["stats"]["symptoms"].as_u64().unwrap() >= 40);
+
+        let (status, _, search_kb) = send(
+            &app,
+            req("GET", "/api/kb?q=mat+khau+filebrowser&lang=vi")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(search_kb["static_cards"][0]["id"], "filebrowser");
+
+        let (status, _, saved) = send(
+            &app,
+            req("POST", "/api/kb/learned")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Fix Umami 502",
+                        "symptom": "password=mySecretPw123 DB boot slow",
+                        "solution": "Wait 10s then restart umami",
+                        "app_hint": "umami",
+                        "source": "manual",
+                        "fingerprint": "manual:umami-502"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!saved["symptom"].as_str().unwrap().contains("mySecretPw123"));
+        let id = saved["id"].as_i64().unwrap();
+
+        let (status, _, saved2) = send(
+            &app,
+            req("POST", "/api/kb/learned")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Fix Umami 502",
+                        "symptom": "slow boot",
+                        "solution": "Wait 10s then restart umami",
+                        "app_hint": "umami",
+                        "source": "manual",
+                        "fingerprint": "manual:umami-502"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved2["verified_count"], 2);
+
+        let (status, _, _) = send(
+            &app,
+            req("PUT", &format!("/api/kb/learned/{id}"))
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Fix Umami 502 Updated",
+                        "symptom": "slow",
+                        "solution": "Wait 15s",
+                        "app_hint": "umami"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, chat_rep) = send(
+            &app,
+            req("POST", "/api/chat")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "message": "mật khẩu mặc định umami là gì?", "lang": "vi" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(chat_rep["fallback"], true);
+        assert!(chat_rep["reply"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("umami"));
+
+        let (status, _, del) = send(
+            &app,
+            req("DELETE", &format!("/api/kb/learned/{id}"))
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(del["ok"], true);
     }
 }

@@ -6,6 +6,7 @@
 pub mod compose;
 pub mod diagnose;
 pub mod format;
+pub mod kb;
 pub mod prompt;
 pub mod redact;
 

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   ExternalLink,
   FileCode2,
@@ -196,6 +197,7 @@ export function AppStore({
           name: stackName.trim() || undefined,
           domain: domain.trim() || undefined,
           force_dns: forceDns,
+          lang,
         }),
       });
       setResult(res);
@@ -405,6 +407,27 @@ export function AppStore({
                     </pre>
                     <p class="font-mono text-[11px] text-zinc-400">
                       → http://localhost:{result.local_port}
+                    </p>
+                  </div>
+                )}
+
+                {result.playbook && (
+                  <div class="rounded-xl border border-sky-500/25 bg-sky-500/8 p-4 space-y-2.5 text-xs">
+                    <div class="font-semibold text-sky-300 flex items-center gap-1.5">
+                      <BookOpen size={14} /> {t.quickStartTitle}
+                    </div>
+                    <p class="text-zinc-200 leading-relaxed">
+                      <span class="text-zinc-400">{t.defaultLoginLabel}</span>{" "}
+                      {result.playbook.default_login}
+                    </p>
+                    <ol class="space-y-1 text-zinc-300 list-decimal list-inside leading-relaxed">
+                      {result.playbook.quick_steps.map((st, idx) => (
+                        <li key={idx}>{st}</li>
+                      ))}
+                    </ol>
+                    <p class="text-[11px] text-zinc-400 pt-1 border-t border-sky-500/20">
+                      <span class="text-amber-300 font-medium">{t.proTipLabel}</span>{" "}
+                      {result.playbook.tips}
                     </p>
                   </div>
                 )}

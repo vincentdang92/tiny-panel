@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -90,6 +90,22 @@ CREATE TABLE domains (
 ALTER TABLE domains ADD COLUMN basic_auth_user TEXT;
 ALTER TABLE domains ADD COLUMN basic_auth_hash TEXT;
 "#,
+    r#"
+CREATE TABLE kb_learned (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint    TEXT NOT NULL UNIQUE,
+    app_hint       TEXT NOT NULL DEFAULT '',
+    title          TEXT NOT NULL,
+    symptom        TEXT NOT NULL,
+    solution       TEXT NOT NULL,
+    source         TEXT NOT NULL,
+    verified_count INTEGER NOT NULL DEFAULT 1,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL,
+    last_hit_at    INTEGER NOT NULL
+);
+CREATE INDEX kb_learned_rank ON kb_learned (verified_count DESC, updated_at DESC);
+"#,
 ];
 
 pub fn now_unix() -> i64 {
@@ -165,6 +181,31 @@ pub struct DomainStored {
     pub container_port: u16,
     pub basic_auth_user: Option<String>,
     pub basic_auth_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LearnedKbRecord {
+    pub id: i64,
+    pub fingerprint: String,
+    pub app_hint: String,
+    pub title: String,
+    pub symptom: String,
+    pub solution: String,
+    pub source: String,
+    pub verified_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_hit_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LearnedKbInput {
+    pub fingerprint: String,
+    pub app_hint: String,
+    pub title: String,
+    pub symptom: String,
+    pub solution: String,
+    pub source: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -583,6 +624,193 @@ impl Db {
         }
         Ok(AuditCheck::Intact(count))
     }
+
+    // ---- self-learning knowledge base ----
+
+    pub fn upsert_kb_learned(&self, input: &LearnedKbInput) -> Result<LearnedKbRecord> {
+        let title = tiny_core::redact::redact_text(input.title.trim())
+            .chars()
+            .take(160)
+            .collect::<String>();
+        let solution = tiny_core::redact::redact_text(input.solution.trim())
+            .chars()
+            .take(2000)
+            .collect::<String>();
+        if title.is_empty() || solution.is_empty() {
+            bail!("Tiêu đề và cách khắc phục không được để trống");
+        }
+        let symptom = tiny_core::redact::redact_text(input.symptom.trim())
+            .chars()
+            .take(400)
+            .collect::<String>();
+        let app_hint = tiny_core::redact::redact_text(input.app_hint.trim())
+            .to_ascii_lowercase()
+            .chars()
+            .take(64)
+            .collect::<String>();
+        let source = input.source.trim().chars().take(32).collect::<String>();
+        let source = if source.is_empty() {
+            "manual".to_string()
+        } else {
+            source
+        };
+
+        let raw_fp = tiny_core::redact::redact_text(input.fingerprint.trim());
+        let fp = if raw_fp.is_empty() {
+            let slug: String = tiny_core::kb::normalize_vi(&format!("{app_hint} {title}"))
+                .replace(' ', "-")
+                .chars()
+                .take(48)
+                .collect();
+            let h = sha256_hex(format!("{app_hint}|{title}").as_bytes());
+            format!("manual:{slug}:{}", &h[..12])
+        } else {
+            raw_fp.chars().take(160).collect()
+        };
+
+        let now = now_unix();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO kb_learned
+                (fingerprint, app_hint, title, symptom, solution, source, verified_count, created_at, updated_at, last_hit_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, ?7)
+             ON CONFLICT(fingerprint) DO UPDATE SET
+                title = excluded.title,
+                symptom = CASE WHEN excluded.symptom != '' THEN excluded.symptom ELSE kb_learned.symptom END,
+                solution = excluded.solution,
+                app_hint = CASE WHEN excluded.app_hint != '' THEN excluded.app_hint ELSE kb_learned.app_hint END,
+                verified_count = kb_learned.verified_count + 1,
+                updated_at = excluded.updated_at,
+                last_hit_at = excluded.last_hit_at",
+            params![fp, app_hint, title, symptom, solution, source, now],
+        )?;
+        conn.execute(
+            "DELETE FROM kb_learned WHERE id NOT IN (
+                SELECT id FROM kb_learned ORDER BY verified_count DESC, updated_at DESC LIMIT 500
+             )",
+            [],
+        )?;
+        let rec = conn.query_row(
+            "SELECT id, fingerprint, app_hint, title, symptom, solution, source, verified_count, created_at, updated_at, last_hit_at
+             FROM kb_learned WHERE fingerprint = ?1",
+            params![fp],
+            row_to_learned_kb,
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_kb_learned(&self, limit: usize) -> Result<Vec<LearnedKbRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, fingerprint, app_hint, title, symptom, solution, source, verified_count, created_at, updated_at, last_hit_at
+             FROM kb_learned ORDER BY verified_count DESC, updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_learned_kb)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn search_kb_learned(
+        &self,
+        query: &str,
+        app_hint: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LearnedKbRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let all = self.list_kb_learned(500)?;
+        let hint_norm = app_hint
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+        let has_query = !query.trim().is_empty();
+        let mut scored: Vec<(u32, LearnedKbRecord)> = Vec::new();
+        for rec in all {
+            let mut sc = if has_query {
+                tiny_core::kb::score_query(
+                    query,
+                    &rec.title,
+                    &format!("{} {}", rec.app_hint, rec.fingerprint),
+                    &format!("{} {}", rec.symptom, rec.solution),
+                )
+            } else {
+                0
+            };
+            if let Some(h) = &hint_norm {
+                if !rec.app_hint.is_empty()
+                    && (h.contains(&rec.app_hint) || rec.app_hint.contains(h.as_str()))
+                {
+                    sc += 10;
+                }
+            }
+            if sc >= 9 {
+                scored.push((sc, rec));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.verified_count.cmp(&a.1.verified_count))
+                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+        });
+        Ok(scored.into_iter().take(limit).map(|(_, r)| r).collect())
+    }
+
+    pub fn update_kb_learned(
+        &self,
+        id: i64,
+        title: &str,
+        symptom: &str,
+        solution: &str,
+        app_hint: &str,
+    ) -> Result<bool> {
+        let title = tiny_core::redact::redact_text(title.trim())
+            .chars()
+            .take(160)
+            .collect::<String>();
+        let solution = tiny_core::redact::redact_text(solution.trim())
+            .chars()
+            .take(2000)
+            .collect::<String>();
+        if title.is_empty() || solution.is_empty() {
+            bail!("Tiêu đề và cách khắc phục không được để trống");
+        }
+        let symptom = tiny_core::redact::redact_text(symptom.trim())
+            .chars()
+            .take(400)
+            .collect::<String>();
+        let app_hint = tiny_core::redact::redact_text(app_hint.trim())
+            .to_ascii_lowercase()
+            .chars()
+            .take(64)
+            .collect::<String>();
+        let n = self.lock().execute(
+            "UPDATE kb_learned SET title = ?2, symptom = ?3, solution = ?4, app_hint = ?5, updated_at = ?6 WHERE id = ?1",
+            params![id, title, symptom, solution, app_hint, now_unix()],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_kb_learned(&self, id: i64) -> Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM kb_learned WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+}
+
+fn row_to_learned_kb(r: &rusqlite::Row<'_>) -> rusqlite::Result<LearnedKbRecord> {
+    Ok(LearnedKbRecord {
+        id: r.get(0)?,
+        fingerprint: r.get(1)?,
+        app_hint: r.get(2)?,
+        title: r.get(3)?,
+        symptom: r.get(4)?,
+        solution: r.get(5)?,
+        source: r.get(6)?,
+        verified_count: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        last_hit_at: r.get(10)?,
+    })
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
@@ -677,5 +905,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(db.verify_audit_chain().unwrap(), AuditCheck::Broken(2));
+    }
+
+    #[test]
+    fn kb_learned_redacts_reinforces_and_searches() {
+        let db = Db::open_in_memory().unwrap();
+        let rec1 = db
+            .upsert_kb_learned(&LearnedKbInput {
+                fingerprint: "wordpress|oom|oom_137".into(),
+                app_hint: "wordpress".into(),
+                title: "WordPress hết RAM".into(),
+                symptom: "password=supersecret123 OOMKilled".into(),
+                solution: "Tăng mem_limit lên 512m".into(),
+                source: "auto_fix".into(),
+            })
+            .unwrap();
+        assert_eq!(rec1.verified_count, 1);
+        assert!(!rec1.symptom.contains("supersecret123"));
+
+        let rec2 = db
+            .upsert_kb_learned(&LearnedKbInput {
+                fingerprint: "wordpress|oom|oom_137".into(),
+                app_hint: "wordpress".into(),
+                title: "WordPress hết RAM".into(),
+                symptom: "".into(),
+                solution: "Tăng mem_limit lên 512m".into(),
+                source: "auto_fix".into(),
+            })
+            .unwrap();
+        assert_eq!(rec2.id, rec1.id);
+        assert_eq!(rec2.verified_count, 2);
+
+        let found = db.search_kb_learned("wordpress het ram", None, 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, rec1.id);
+
+        assert!(db
+            .update_kb_learned(
+                rec1.id,
+                "WordPress OOM 512m",
+                "OOMKilled",
+                "Nâng lên 512m",
+                "wordpress"
+            )
+            .unwrap());
+        assert!(db.delete_kb_learned(rec1.id).unwrap());
+        assert!(db.list_kb_learned(10).unwrap().is_empty());
     }
 }

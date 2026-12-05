@@ -133,6 +133,9 @@ fn rules() -> &'static [Rule] {
             (r"\bAIza[0-9A-Za-z_\-]{35}", REDACTED),
             // GitHub tokens
             (r"\bgh[pousr]_[A-Za-z0-9]{36,}", REDACTED),
+            // TinyPanel API / MCP tokens (`tp_<alnum>`), leaving `tp-<hex>` sslip hostnames intact.
+            (r"\btp_[A-Za-z0-9]{20,}\b", REDACTED),
+            // GitHub PATs
             (r"\bgithub_pat_[A-Za-z0-9_]{22,}", REDACTED),
             // Slack tokens
             (r"\bxox[abprs]-[A-Za-z0-9\-]{10,}", REDACTED),
@@ -241,5 +244,19 @@ mod tests {
     fn plain_text_untouched() {
         let s = "Error: listen EADDRINUSE: address already in use :::3000";
         assert_eq!(redact_text(s), s);
+    }
+
+    #[test]
+    fn tp_tokens_redacted_preserving_sslip_host() {
+        let raw =
+            "https://tp-a1b2c3d4.103-170-122-177.sslip.io/api/mcp/tp_AbCdEf0123456789GhIjKlMn";
+        assert_eq!(
+            redact_text(raw),
+            "https://tp-a1b2c3d4.103-170-122-177.sslip.io/api/mcp/[REDACTED]"
+        );
+        assert_eq!(
+            redact_text("bearer tp_0123456789abcdef0123456789 ok"),
+            "bearer [REDACTED] ok"
+        );
     }
 }

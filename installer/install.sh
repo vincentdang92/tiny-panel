@@ -298,6 +298,13 @@ start_service() {
         warn "Không thấy systemd. Chạy thủ công: TINY_DATA_DIR=${DATA_DIR} TINY_MODE=${MODE} ${BIN_DIR}/tiny serve"
         return 1
     fi
+    if [ "$MODE" = "standalone" ] && caddy_admin_up; then
+        PANEL_DOMAIN="$("${BIN_DIR}/tiny" --data-dir "${DATA_DIR}" --mode "${MODE}" panel-domain --show --quiet 2>/dev/null || true)"
+        if [ -z "$PANEL_DOMAIN" ]; then
+            PANEL_DOMAIN="$("${BIN_DIR}/tiny" --data-dir "${DATA_DIR}" --mode "${MODE}" panel-domain --auto --quiet 2>/dev/null || true)"
+            [ -n "$PANEL_DOMAIN" ] && ok "Đã bật Auto-HTTPS cho Web UI: https://${PANEL_DOMAIN}"
+        fi
+    fi
     write_unit
     systemctl daemon-reload
     systemctl enable "$SERVICE" >/dev/null 2>&1
@@ -336,9 +343,23 @@ print_summary() {
     echo "    sudo tiny doctor <container>     # chẩn đoán lỗi bằng AI"
     echo "    sudo tiny clean                  # dọn ổ đĩa Docker"
     echo
-    echo "  Mở Web UI từ máy bạn qua SSH tunnel:"
-    echo "    ssh -L 7878:${BIND} root@<IP-VPS>   →  http://localhost:7878"
-    echo
+    PANEL_URL=""
+    if [ -x "${BIN_DIR}/tiny" ]; then
+        PD="$("${BIN_DIR}/tiny" --data-dir "${DATA_DIR}" panel-domain --show --quiet 2>/dev/null || true)"
+        [ -n "$PD" ] && PANEL_URL="https://${PD}"
+    fi
+    if [ -n "$PANEL_URL" ]; then
+        echo "  Mở Web UI trực tiếp trên trình duyệt (HTTPS tự động, không cần SSH):"
+        echo "    ${PANEL_URL}"
+        echo
+        echo "  Kết nối AI Agent (Antigravity / Cursor / Claude / n8n) không cần SSH:"
+        echo "    sudo tiny mcp-setup"
+        echo
+    else
+        echo "  Mở Web UI từ máy bạn qua SSH tunnel:"
+        echo "    ssh -L 7878:${BIND} root@<IP-VPS>   →  http://localhost:7878"
+        echo
+    fi
     echo "  Gỡ cài đặt:"
     echo "    curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | sudo sh -s -- --uninstall"
     echo

@@ -3,17 +3,21 @@
 //! Communicates with Caddy strictly over its HTTP JSON Admin API
 //! (`http://127.0.0.1:2019`) — never by shelling out or editing Caddyfiles.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 
+use crate::auth;
 use crate::docker::DockerService;
 use crate::store::{Db, DomainRecord};
 
 pub const DEFAULT_ADMIN_URL: &str = "http://127.0.0.1:2019";
+pub const PANEL_DOMAIN_KEY: &str = "panel_domain";
+pub const PANEL_UPSTREAM_KEY: &str = "panel_upstream";
+const DEFAULT_PANEL_UPSTREAM: &str = "127.0.0.1:7878";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn validate_domain(raw: &str) -> Result<String> {
@@ -53,7 +57,39 @@ pub async fn is_running(admin_url: &str) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
-async fn vps_public_ipv4() -> Option<IpAddr> {
+/// Returns `true` when `ip` is a globally routable IPv4 address (rejecting RFC 1918,
+/// loopback, link-local/metadata `169.254.0.0/16`, CGNAT `100.64.0.0/10`, etc.).
+pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_documentation()
+        && !ip.is_multicast()
+        && !is_cgnat
+}
+
+pub fn format_sslip_domain(ip: Ipv4Addr, nonce: u32) -> String {
+    let o = ip.octets();
+    format!(
+        "tp-{nonce:08x}.{}-{}-{}-{}.sslip.io",
+        o[0], o[1], o[2], o[3]
+    )
+}
+
+pub fn generate_sslip_domain(ip: Ipv4Addr) -> Result<String> {
+    if !is_public_ipv4(ip) {
+        bail!("IP {ip} không phải địa chỉ IPv4 công khai");
+    }
+    let bytes = auth::random_bytes::<4>()?;
+    let nonce = u32::from_be_bytes(bytes);
+    Ok(format_sslip_domain(ip, nonce))
+}
+
+pub async fn vps_public_ipv4() -> Option<Ipv4Addr> {
     let c = Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
@@ -66,7 +102,8 @@ async fn vps_public_ipv4() -> Option<IpAddr> {
         .text()
         .await
         .ok()?;
-    txt.trim().parse().ok()
+    let ip: Ipv4Addr = txt.trim().parse().ok()?;
+    is_public_ipv4(ip).then_some(ip)
 }
 
 /// Verifies that `domain` resolves in DNS and (unless `force`) points to this VPS.
@@ -83,7 +120,7 @@ pub async fn check_dns(domain: &str, force: bool) -> Result<Vec<IpAddr>> {
     }
     if !force {
         if let Some(pub_ip) = vps_public_ipv4().await {
-            if !addrs.contains(&pub_ip) {
+            if !addrs.contains(&IpAddr::V4(pub_ip)) {
                 let got: Vec<String> = addrs.iter().map(|ip| ip.to_string()).collect();
                 bail!(
                     "Domain '{domain}' đang trỏ về {}, chưa trỏ về IP VPS này ({pub_ip}). (Nếu đang bật Cloudflare Proxy, hãy chọn bỏ qua kiểm tra IP.)",
@@ -116,12 +153,32 @@ pub fn hash_basic_password(password: &str) -> Result<String> {
     Ok(hashed.format_for_version(bcrypt::Version::TwoA))
 }
 
-/// Builds the full Caddy JSON config for all saved domains and pushes it to `/load`.
+pub fn get_panel_domain(db: &Db) -> Result<Option<String>> {
+    Ok(db
+        .get_setting(PANEL_DOMAIN_KEY)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+/// Builds the full Caddy JSON config for all saved domains (including optional panel domain)
+/// and pushes it to `/load`.
 pub async fn sync(admin_url: &str, db: &Db, docker: &DockerService) -> Result<()> {
     let domains = db.list_domains_full()?;
-    let mut routes: Vec<Value> = Vec::with_capacity(domains.len());
+    let panel_domain = get_panel_domain(db)?;
+    let mut routes: Vec<Value> = Vec::with_capacity(domains.len() + 1);
+
+    if let Some(ref pd) = panel_domain {
+        let upstream = db
+            .get_setting(PANEL_UPSTREAM_KEY)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_PANEL_UPSTREAM.to_string());
+        routes.push(panel_route_json(pd, &upstream));
+    }
 
     for d in &domains {
+        if panel_domain.as_deref() == Some(d.domain.as_str()) {
+            continue;
+        }
         let upstream = match docker
             .resolve_upstream(&d.container_name, d.container_port)
             .await
@@ -186,8 +243,61 @@ pub fn route_json(domain: &str, upstream: &str, basic_auth: Option<(&str, &str)>
     }
     handlers.push(json!({
         "handler": "reverse_proxy",
+        "headers": {
+            "request": {
+                "set": {
+                    "X-Real-Client-Ip": ["{http.request.remote.host}"],
+                    "X-Forwarded-Proto": ["{http.request.scheme}"]
+                }
+            }
+        },
         "upstreams": [{ "dial": upstream }]
     }));
+
+    json!({
+        "match": [{ "host": [domain] }],
+        "handle": [{
+            "handler": "subroute",
+            "routes": [{
+                "handle": handlers
+            }]
+        }],
+        "terminal": true
+    })
+}
+
+/// Hardened Caddy reverse proxy route for the TinyPanel control plane & Magic MCP endpoint.
+/// Overwrites `X-Real-Client-Ip` and `X-Forwarded-Proto` from Caddy's socket context so
+/// clients cannot spoof IP/HTTPS headers, and sets strict security response headers.
+pub fn panel_route_json(domain: &str, upstream: &str) -> Value {
+    let handlers = vec![
+        json!({
+            "handler": "headers",
+            "response": {
+                "deferred": true,
+                "delete": ["Server", "X-Powered-By"],
+                "set": {
+                    "Strict-Transport-Security": ["max-age=31536000"],
+                    "X-Content-Type-Options": ["nosniff"],
+                    "X-Frame-Options": ["DENY"],
+                    "Referrer-Policy": ["no-referrer"],
+                    "Content-Security-Policy": ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"]
+                }
+            }
+        }),
+        json!({
+            "handler": "reverse_proxy",
+            "headers": {
+                "request": {
+                    "set": {
+                        "X-Real-Client-Ip": ["{http.request.remote.host}"],
+                        "X-Forwarded-Proto": ["{http.request.scheme}"]
+                    }
+                }
+            },
+            "upstreams": [{ "dial": upstream }]
+        }),
+    ];
 
     json!({
         "match": [{ "host": [domain] }],
@@ -226,6 +336,9 @@ pub async fn add_domain(
     force_dns: bool,
 ) -> Result<DomainRecord> {
     let domain = validate_domain(raw_domain)?;
+    if get_panel_domain(db)?.as_deref() == Some(domain.as_str()) {
+        bail!("Domain '{domain}' đang được dùng cho bảng điều khiển TinyPanel");
+    }
     if port == 0 {
         bail!("Port phải từ 1 đến 65535");
     }
@@ -283,6 +396,74 @@ pub async fn remove_domain(
     Ok(deleted)
 }
 
+/// Configures or clears the dedicated HTTPS domain for TinyPanel's UI & Magic MCP endpoint.
+/// Validates DNS and rejects collisions with existing container domains. If Caddy Admin API
+/// fails to apply the route, database settings are rolled back before returning the error.
+pub async fn set_panel_domain(
+    admin_url: &str,
+    db: &Db,
+    docker: &DockerService,
+    raw_domain: Option<&str>,
+    upstream: Option<&str>,
+    force_dns: bool,
+) -> Result<Option<String>> {
+    let prev_domain = db.get_setting(PANEL_DOMAIN_KEY)?.unwrap_or_default();
+    let prev_upstream = db.get_setting(PANEL_UPSTREAM_KEY)?.unwrap_or_default();
+
+    let Some(raw) = raw_domain.map(str::trim).filter(|s| !s.is_empty()) else {
+        db.set_setting(PANEL_DOMAIN_KEY, "")?;
+        if is_running(admin_url).await {
+            if let Err(e) = sync(admin_url, db, docker).await {
+                let _ = db.set_setting(PANEL_DOMAIN_KEY, &prev_domain);
+                return Err(e);
+            }
+        }
+        return Ok(None);
+    };
+
+    let domain = validate_domain(raw)?;
+    if db.list_domains_full()?.iter().any(|d| d.domain == domain) {
+        bail!("Domain '{domain}' đang được gán cho một container");
+    }
+    check_dns(&domain, force_dns).await?;
+
+    let chosen_upstream = upstream
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!prev_upstream.trim().is_empty()).then_some(prev_upstream.clone()))
+        .unwrap_or_else(|| DEFAULT_PANEL_UPSTREAM.to_string());
+
+    db.set_setting(PANEL_DOMAIN_KEY, &domain)?;
+    db.set_setting(PANEL_UPSTREAM_KEY, &chosen_upstream)?;
+
+    if is_running(admin_url).await {
+        if let Err(e) = sync(admin_url, db, docker).await {
+            let _ = db.set_setting(PANEL_DOMAIN_KEY, &prev_domain);
+            let _ = db.set_setting(PANEL_UPSTREAM_KEY, &prev_upstream);
+            return Err(e);
+        }
+    }
+    Ok(Some(domain))
+}
+
+/// Generates an unguessable `tp-<hex8>.<ip>.sslip.io` domain from this VPS's public IPv4
+/// and activates it via Caddy HTTPS.
+pub async fn enable_auto_panel_domain(
+    admin_url: &str,
+    db: &Db,
+    docker: &DockerService,
+    upstream: Option<&str>,
+) -> Result<String> {
+    let pub_ip = vps_public_ipv4()
+        .await
+        .ok_or_else(|| anyhow!("Không xác định được IPv4 công khai của VPS"))?;
+    let domain = generate_sslip_domain(pub_ip)?;
+    set_panel_domain(admin_url, db, docker, Some(&domain), upstream, false)
+        .await?
+        .ok_or_else(|| anyhow!("Không lưu được panel domain"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +503,41 @@ mod tests {
 
         let h = hash_basic_password("secret123").unwrap();
         assert!(h.starts_with("$2a$"));
+    }
+
+    #[test]
+    fn public_ipv4_and_sslip_format() {
+        assert!(is_public_ipv4(Ipv4Addr::new(103, 170, 122, 177)));
+        for bad in [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 5),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(0, 0, 0, 0),
+        ] {
+            assert!(!is_public_ipv4(bad), "{bad} must not be treated as public");
+        }
+
+        let d = format_sslip_domain(Ipv4Addr::new(103, 170, 122, 177), 0x0a1b2c3d);
+        assert_eq!(d, "tp-0a1b2c3d.103-170-122-177.sslip.io");
+        assert_eq!(validate_domain(&d).unwrap(), d);
+
+        let route = panel_route_json(&d, "127.0.0.1:7878");
+        let handle = &route["handle"][0]["routes"][0]["handle"];
+        assert_eq!(
+            handle[0]["response"]["set"]["Strict-Transport-Security"][0],
+            "max-age=31536000"
+        );
+        assert_eq!(handle[0]["response"]["set"]["X-Frame-Options"][0], "DENY");
+        assert_eq!(
+            handle[1]["headers"]["request"]["set"]["X-Real-Client-Ip"][0],
+            "{http.request.remote.host}"
+        );
+        assert_eq!(
+            handle[1]["headers"]["request"]["set"]["X-Forwarded-Proto"][0],
+            "{http.request.scheme}"
+        );
     }
 }

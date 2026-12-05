@@ -802,20 +802,26 @@ async fn handle_one(ctx: &McpContext, req: Value) -> Option<Value> {
     let id = id?;
 
     let resp = match method {
-        "initialize" => rpc_ok(
-            id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "tinypanel",
-                    "version": tiny_core::VERSION
-                }
-            }),
-        ),
+        "initialize" => {
+            let negotiated = match params.get("protocolVersion").and_then(|v| v.as_str()) {
+                Some("2025-03-26") => "2025-03-26",
+                _ => PROTOCOL_VERSION,
+            };
+            rpc_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "tinypanel",
+                        "version": tiny_core::VERSION
+                    }
+                }),
+            )
+        }
         "ping" => rpc_ok(id, json!({})),
         "prompts/list" => rpc_ok(id, json!({ "prompts": [] })),
         "tools/list" => {

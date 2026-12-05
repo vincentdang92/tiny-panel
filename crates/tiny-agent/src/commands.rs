@@ -375,6 +375,115 @@ pub async fn domain_ls(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn panel_domain_cmd(
+    data_dir: &Path,
+    mode: &str,
+    auto: bool,
+    domain: Option<String>,
+    force: bool,
+    off: bool,
+    show: bool,
+    quiet: bool,
+) -> Result<()> {
+    let db = Db::open_in_dir(data_dir)?;
+    if show || (!auto && domain.is_none() && !off) {
+        let current = caddy::get_panel_domain(&db)?;
+        if quiet {
+            if let Some(d) = current {
+                println!("{d}");
+            }
+        } else if let Some(d) = current {
+            println!("HTTPS Panel UI: https://{d}");
+        } else {
+            println!("Chưa cấu hình panel domain. Chạy `sudo tiny panel-domain --auto` để bật.");
+        }
+        return Ok(());
+    }
+
+    let docker = DockerService::connect();
+    if off {
+        caddy::set_panel_domain(caddy::DEFAULT_ADMIN_URL, &db, &docker, None, None, false).await?;
+        if !quiet {
+            println!("✅ Đã tắt HTTPS domain cho bảng điều khiển.");
+        }
+        return Ok(());
+    }
+
+    if effective_mode(&db, mode) != "standalone" {
+        if caddy::is_running(caddy::DEFAULT_ADMIN_URL).await {
+            db.set_setting(MODE_SETTING_KEY, "standalone")?;
+        } else {
+            bail!("Cần chế độ Standalone và Caddy đang chạy (127.0.0.1:2019) để bật Auto-HTTPS.");
+        }
+    }
+
+    let final_domain = if auto {
+        caddy::enable_auto_panel_domain(caddy::DEFAULT_ADMIN_URL, &db, &docker, None).await?
+    } else if let Some(ref d) = domain {
+        caddy::set_panel_domain(caddy::DEFAULT_ADMIN_URL, &db, &docker, Some(d), None, force)
+            .await?
+            .unwrap_or_default()
+    } else {
+        unreachable!()
+    };
+
+    if quiet {
+        println!("{final_domain}");
+    } else {
+        println!("✅ Đã bật HTTPS cho bảng điều khiển: https://{final_domain}");
+    }
+    Ok(())
+}
+
+pub async fn mcp_setup(data_dir: &Path, mode: &str, scope_str: &str, days: u32) -> Result<()> {
+    let db = Db::open_in_dir(data_dir)?;
+    let scope: auth::TokenScope = scope_str.parse().map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let mut pd = caddy::get_panel_domain(&db)?;
+    if pd.is_none() && caddy::is_running(caddy::DEFAULT_ADMIN_URL).await {
+        if effective_mode(&db, mode) != "standalone" {
+            db.set_setting(MODE_SETTING_KEY, "standalone")?;
+        }
+        let docker = DockerService::connect();
+        pd = Some(
+            caddy::enable_auto_panel_domain(caddy::DEFAULT_ADMIN_URL, &db, &docker, None).await?,
+        );
+    }
+    let panel_domain = pd.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Chưa có HTTPS panel domain. Chạy `sudo tiny panel-domain --auto` trước (cần Caddy đang chạy)."
+        )
+    })?;
+
+    let (raw_tok, prefix, hash) = auth::new_api_token()?;
+    let expires_at =
+        (days > 0).then(|| crate::store::now_unix() + (days.min(3650) as i64) * 86_400);
+    let tok_name = format!("mcp-setup-{}", scope.as_str());
+    db.create_api_token(&tok_name, &prefix, &hash, scope.as_str(), expires_at)?;
+    db.audit_best_effort(
+        "cli",
+        "api_token_created",
+        Some(&tok_name),
+        Some(scope.as_str()),
+    );
+
+    let magic_url = format!("https://{panel_domain}/api/mcp/{raw_tok}");
+    let snippet = serde_json::json!({
+        "mcpServers": {
+            "tinypanel-vps": {
+                "url": magic_url
+            }
+        }
+    });
+
+    println!("✅ Magic MCP URL (chỉ hiển thị 1 lần, giữ bí mật như mật khẩu!):");
+    println!("  {magic_url}");
+    println!("\nDán vào mcp_config.json (Antigravity / Cursor / Windsurf / Claude):");
+    println!("{}", serde_json::to_string_pretty(&snippet)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

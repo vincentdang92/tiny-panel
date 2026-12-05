@@ -85,6 +85,29 @@ async fn main() -> Result<()> {
             DomainCmd::Ls => commands::domain_ls(&cli.data_dir).await,
         },
         Command::Mcp => mcp::run_stdio(cli.data_dir, cli.mode).await,
+        Command::PanelDomain {
+            auto,
+            domain,
+            force,
+            off,
+            show,
+            quiet,
+        } => {
+            commands::panel_domain_cmd(
+                &cli.data_dir,
+                &cli.mode,
+                auto,
+                domain,
+                force,
+                off,
+                show,
+                quiet,
+            )
+            .await
+        }
+        Command::McpSetup { scope, days } => {
+            commands::mcp_setup(&cli.data_dir, &cli.mode, &scope, days).await
+        }
         Command::Uninstall => not_yet("uninstall", "F1"),
     }
 }

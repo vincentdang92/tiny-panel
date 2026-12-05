@@ -2,6 +2,8 @@ import { useEffect, useState } from "preact/hooks";
 import {
   CheckCircle2,
   Copy,
+  ExternalLink,
+  Globe,
   KeyRound,
   Plus,
   ShieldAlert,
@@ -16,6 +18,7 @@ import {
   type AiProvider,
   type ApiTokenRecord,
   type CreatedTokenResponse,
+  type PanelDomainResponse,
   type TokenScope,
 } from "../api";
 import { formatTime } from "../format";
@@ -34,11 +37,13 @@ export function AiSettings() {
   const [testing, setTesting] = useState(false);
 
   // MCP Hub & API Tokens
-  const [mcpTab, setMcpTab] = useState<"ssh" | "http">("ssh");
+  const [mcpTab, setMcpTab] = useState<"magic" | "ssh" | "http">("magic");
+  const [panelInfo, setPanelInfo] = useState<PanelDomainResponse | null>(null);
+  const [magicBusy, setMagicBusy] = useState(false);
   const [tokens, setTokens] = useState<ApiTokenRecord[]>([]);
   const [tokName, setTokName] = useState("");
   const [tokScope, setTokScope] = useState<TokenScope>("deploy");
-  const [tokTtl, setTokTtl] = useState<number>(0);
+  const [tokTtl, setTokTtl] = useState<number>(90);
   const [creatingTok, setCreatingTok] = useState(false);
   const [newToken, setNewToken] = useState<string | null>(null);
 
@@ -73,6 +78,10 @@ export function AiSettings() {
     api<ApiTokenRecord[]>("/api/tokens").then(setTokens).catch(() => {});
   }
 
+  async function loadPanelInfo() {
+    api<PanelDomainResponse>("/api/settings/panel-domain").then(setPanelInfo).catch(() => {});
+  }
+
   useEffect(() => {
     api<AiConfigView>("/api/settings/ai")
       .then((c) => {
@@ -83,6 +92,7 @@ export function AiSettings() {
       })
       .catch(() => {});
     loadTokens();
+    loadPanelInfo();
   }, []);
 
   function selectProvider(p: AiProvider) {
@@ -144,12 +154,59 @@ export function AiSettings() {
       });
       setNewToken(res.token);
       setTokName("");
-      setMcpTab("http");
+      setMcpTab(panelInfo?.panel_domain ? "magic" : "http");
       await loadTokens();
     } catch (err) {
       ui.toast("err", err instanceof ApiErr ? err.message : "Error");
     } finally {
       setCreatingTok(false);
+    }
+  }
+
+  async function quickMagicSetup() {
+    setMagicBusy(true);
+    try {
+      let activeDomain = panelInfo?.panel_domain ?? null;
+      if (!activeDomain) {
+        const res = await api<{ ok: boolean; panel_domain: string; mode: string }>(
+          "/api/settings/panel-domain",
+          {
+            method: "POST",
+            body: JSON.stringify({ auto: true }),
+          }
+        );
+        activeDomain = res.panel_domain;
+        await loadPanelInfo();
+      }
+      const ttlDays = tokTtl > 0 ? tokTtl : 90;
+      const tokRes = await api<CreatedTokenResponse>("/api/tokens", {
+        method: "POST",
+        body: JSON.stringify({
+          name: tokName.trim() || "magic-mcp",
+          scope: tokScope,
+          ttl_days: ttlDays,
+        }),
+      });
+      setNewToken(tokRes.token);
+      setMcpTab("magic");
+      await loadTokens();
+      const snippet = JSON.stringify(
+        {
+          mcpServers: {
+            "tinypanel-vps": {
+              url: `https://${activeDomain}/api/mcp/${tokRes.token}`,
+            },
+          },
+        },
+        null,
+        2
+      );
+      navigator.clipboard?.writeText(snippet).catch(() => {});
+      ui.toast("ok", t.mcpMagicReady);
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setMagicBusy(false);
     }
   }
 
@@ -179,6 +236,21 @@ export function AiSettings() {
 
   const meta = providers.find((x) => x.id === provider);
   const originUrl = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7878";
+  const magicBaseUrl = panelInfo?.panel_domain
+    ? `https://${panelInfo.panel_domain}`
+    : originUrl;
+
+  const magicSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        "tinypanel-vps": {
+          url: `${magicBaseUrl}/api/mcp/${newToken ?? "<YOUR_TP_TOKEN>"}`,
+        },
+      },
+    },
+    null,
+    2
+  );
 
   const sshSnippet = JSON.stringify(
     {
@@ -197,7 +269,7 @@ export function AiSettings() {
     {
       mcpServers: {
         "tinypanel-vps": {
-          url: `${originUrl}/api/mcp`,
+          url: `${magicBaseUrl}/api/mcp`,
           headers: {
             Authorization: `Bearer ${newToken ?? "<YOUR_TP_TOKEN>"}`,
           },
@@ -314,10 +386,21 @@ export function AiSettings() {
           <div class="flex flex-wrap gap-2">
             <button
               type="button"
+              onClick={() => setMcpTab("magic")}
+              class={`px-3 py-1.5 rounded-xl text-xs font-medium border cursor-pointer transition ${
+                mcpTab === "magic"
+                  ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {t.mcpModeMagic}
+            </button>
+            <button
+              type="button"
               onClick={() => setMcpTab("ssh")}
               class={`px-3 py-1.5 rounded-xl text-xs font-medium border cursor-pointer transition ${
                 mcpTab === "ssh"
-                  ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                  ? "bg-sky-500/15 border-sky-500/35 text-sky-300"
                   : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
               }`}
             >
@@ -337,19 +420,79 @@ export function AiSettings() {
           </div>
 
           <p class="text-xs text-zinc-400">
-            {mcpTab === "ssh" ? t.mcpSshHint : t.mcpHttpHint}
+            {mcpTab === "magic"
+              ? t.mcpMagicHint
+              : mcpTab === "ssh"
+                ? t.mcpSshHint
+                : t.mcpHttpHint}
           </p>
+
+          {mcpTab === "magic" && (
+            <div class="space-y-3">
+              {panelInfo?.panel_domain && (
+                <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs">
+                  <span class="inline-flex items-center gap-1.5 text-emerald-200">
+                    <Globe size={13} class="text-emerald-400 shrink-0" />
+                    <span>{t.mcpPanelHttpsActive}</span>
+                    <a
+                      href={`https://${panelInfo.panel_domain}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      class="font-mono underline hover:text-white inline-flex items-center gap-1"
+                    >
+                      https://{panelInfo.panel_domain}
+                      <ExternalLink size={11} />
+                    </a>
+                  </span>
+                </div>
+              )}
+
+              {panelInfo && !panelInfo.caddy_running && !panelInfo.panel_domain && (
+                <div class="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  {t.mcpMagicNeedsStandalone}
+                </div>
+              )}
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={magicBusy || (!!panelInfo && !panelInfo.caddy_running && !panelInfo.panel_domain)}
+                  onClick={quickMagicSetup}
+                  class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+                >
+                  <Sparkles size={14} />
+                  {magicBusy
+                    ? t.mcpEnablingMagic
+                    : panelInfo?.panel_domain
+                      ? t.mcpCreateMagicBtn
+                      : t.mcpEnableAutoHttpsBtn}
+                </button>
+              </div>
+            </div>
+          )}
 
           <div class="relative rounded-xl border border-zinc-800 bg-zinc-950 p-3.5">
             <button
               type="button"
-              onClick={() => copyText(mcpTab === "ssh" ? sshSnippet : httpSnippet)}
+              onClick={() =>
+                copyText(
+                  mcpTab === "magic"
+                    ? magicSnippet
+                    : mcpTab === "ssh"
+                      ? sshSnippet
+                      : httpSnippet
+                )
+              }
               class="absolute right-2.5 top-2.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-200 cursor-pointer"
             >
               <Copy size={12} /> {t.mcpCopyConfig}
             </button>
             <pre class="text-[11px] font-mono text-emerald-300 overflow-x-auto pr-28">
-              {mcpTab === "ssh" ? sshSnippet : httpSnippet}
+              {mcpTab === "magic"
+                ? magicSnippet
+                : mcpTab === "ssh"
+                  ? sshSnippet
+                  : httpSnippet}
             </pre>
           </div>
 

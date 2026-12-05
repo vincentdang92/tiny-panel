@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import {
   CheckCircle2,
+  Copy,
   ExternalLink,
   Globe,
   Lock,
@@ -11,7 +12,14 @@ import {
   X,
   Zap,
 } from "lucide-preact";
-import { api, ApiErr, type ContainerView, type DomainRecord, type DomainsResponse } from "../api";
+import {
+  api,
+  ApiErr,
+  type ContainerView,
+  type DomainRecord,
+  type DomainsResponse,
+  type PanelDomainResponse,
+} from "../api";
 import { useT } from "../i18n";
 import { useUi } from "./UiKit";
 
@@ -39,10 +47,18 @@ export function Domains({ containers, onModeChanged }: Props) {
   const [lockPass, setLockPass] = useState("");
   const [savingLock, setSavingLock] = useState(false);
 
+  const [panelInfo, setPanelInfo] = useState<PanelDomainResponse | null>(null);
+  const [panelDomainInput, setPanelDomainInput] = useState("");
+  const [panelForce, setPanelForce] = useState(false);
+  const [panelBusy, setPanelBusy] = useState(false);
+
   const load = () => {
     api<DomainsResponse>("/api/domains")
       .then(setData)
       .catch((e) => ui.toast("err", e instanceof ApiErr ? e.message : "Error"));
+    api<PanelDomainResponse>("/api/settings/panel-domain")
+      .then(setPanelInfo)
+      .catch(() => {});
   };
 
   useEffect(load, []);
@@ -168,6 +184,65 @@ export function Domains({ containers, onModeChanged }: Props) {
     }
   }
 
+  async function enableAutoPanelDomain() {
+    setPanelBusy(true);
+    try {
+      const res = await api<{ ok: boolean; panel_domain: string }>("/api/settings/panel-domain", {
+        method: "POST",
+        body: JSON.stringify({ auto: true }),
+      });
+      ui.toast("ok", `${t.panelDomainSavedOk} https://${res.panel_domain}`);
+      load();
+      onModeChanged?.();
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
+  async function saveCustomPanelDomain(e: Event) {
+    e.preventDefault();
+    if (!panelDomainInput.trim()) return;
+    setPanelBusy(true);
+    try {
+      const res = await api<{ ok: boolean; panel_domain: string }>("/api/settings/panel-domain", {
+        method: "POST",
+        body: JSON.stringify({
+          domain: panelDomainInput.trim(),
+          force: panelForce,
+        }),
+      });
+      setPanelDomainInput("");
+      ui.toast("ok", `${t.panelDomainSavedOk} https://${res.panel_domain}`);
+      load();
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
+  async function disablePanelDomain() {
+    const ok = await ui.confirm({
+      title: t.panelDomainConfirmDisableTitle,
+      description: t.panelDomainConfirmDisableDesc,
+      confirmLabel: t.panelDomainDisableBtn,
+      danger: true,
+    });
+    if (!ok) return;
+    setPanelBusy(true);
+    try {
+      await api("/api/settings/panel-domain", { method: "DELETE" });
+      ui.toast("ok", t.panelDomainRemovedOk);
+      load();
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
   if (data && data.mode !== "standalone") {
     return (
       <div class="max-w-xl tp-card p-6 space-y-4">
@@ -186,7 +261,7 @@ export function Domains({ containers, onModeChanged }: Props) {
           </div>
         )}
 
-        <div>
+        <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={switchingMode}
@@ -196,6 +271,17 @@ export function Domains({ containers, onModeChanged }: Props) {
             <Zap size={14} />
             {switchingMode ? t.switchingMode : t.enableStandaloneBtn}
           </button>
+          {data.caddy_running && (
+            <button
+              type="button"
+              disabled={panelBusy}
+              onClick={enableAutoPanelDomain}
+              class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-50 text-xs font-medium text-emerald-200 cursor-pointer"
+            >
+              <ShieldCheck size={14} />
+              {t.panelDomainEnableAuto}
+            </button>
+          )}
         </div>
       </div>
     );
@@ -235,6 +321,91 @@ export function Domains({ containers, onModeChanged }: Props) {
               {t.switchToSidecarBtn}
             </button>
           </div>
+        )}
+      </div>
+
+      <div class="tp-card p-4 space-y-3 border-emerald-500/25">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-zinc-100 flex items-center gap-1.5">
+              <ShieldCheck size={15} class="text-emerald-400" />
+              {t.panelDomainTitle}
+            </h3>
+            <p class="text-xs text-zinc-400 mt-0.5">{t.panelDomainDesc}</p>
+          </div>
+          {!panelInfo?.panel_domain && (
+            <button
+              type="button"
+              disabled={panelBusy || !data?.caddy_running}
+              onClick={enableAutoPanelDomain}
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+            >
+              <Zap size={13} />
+              {t.panelDomainEnableAuto}
+            </button>
+          )}
+        </div>
+
+        {panelInfo?.panel_domain ? (
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs">
+            <a
+              href={`https://${panelInfo.panel_domain}`}
+              target="_blank"
+              rel="noreferrer"
+              class="font-mono text-emerald-200 underline hover:text-white inline-flex items-center gap-1.5 break-all"
+            >
+              https://{panelInfo.panel_domain}
+              <ExternalLink size={12} />
+            </a>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(`https://${panelInfo.panel_domain}`).then(
+                    () => ui.toast("info", "Copied"),
+                    () => {}
+                  );
+                }}
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-200 cursor-pointer"
+              >
+                <Copy size={12} /> Copy
+              </button>
+              <button
+                type="button"
+                disabled={panelBusy}
+                onClick={disablePanelDomain}
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/15 disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 size={12} /> {t.panelDomainDisableBtn}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form onSubmit={saveCustomPanelDomain} class="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              placeholder={t.panelDomainCustomPlaceholder}
+              value={panelDomainInput}
+              onInput={(e) => setPanelDomainInput((e.target as HTMLInputElement).value)}
+              class="flex-1 min-w-[200px] rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 font-mono focus:border-emerald-500 focus:outline-none"
+            />
+            <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={panelForce}
+                onChange={(e) => setPanelForce((e.target as HTMLInputElement).checked)}
+                class="accent-emerald-500"
+              />
+              Cloudflare Proxy
+            </label>
+            <button
+              type="submit"
+              disabled={panelBusy || !panelDomainInput.trim()}
+              class="px-3 py-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 disabled:opacity-50 text-xs text-zinc-200 cursor-pointer"
+            >
+              {t.panelDomainSetBtn}
+            </button>
+          </form>
         )}
       </div>
 

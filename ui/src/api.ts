@@ -362,6 +362,13 @@ export interface CreatedTokenResponse {
   record: ApiTokenRecord;
 }
 
+export interface PanelDomainResponse {
+  panel_domain: string | null;
+  caddy_running: boolean;
+  mode: string;
+  public_ip: string | null;
+}
+
 export class ApiErr extends Error {
   status: number;
   constructor(status: number, message: string) {

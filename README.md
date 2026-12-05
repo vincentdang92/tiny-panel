@@ -1,9 +1,10 @@
 # TinyPanel
 
-> Panel Docker siêu nhẹ cho VPS 1GB, dành cho cả người no-code / low-code. **Phiên bản v0.6.0 — MCP Server thuần Rust, API Token phân quyền & Deploy thẳng Mã nguồn lên HTTPS.**
+> Panel Docker siêu nhẹ cho VPS 1GB, dành cho cả người no-code / low-code. **Phiên bản v0.6.1 — Auto-HTTPS Không Cần SSH (`sslip.io`) & 1-Click Magic MCP URL bảo mật chặt chẽ.**
 
 - 🪶 Một file binary tĩnh ~5MB, **RAM ~5MB** khi chạy (bản release)
-- 🔌 **AI-Native MCP Server (`0 MB` RAM rỗi):** Cắm thẳng **Antigravity / Cursor / Claude Code / n8n** qua SSH (`tiny mcp`) hoặc HTTP (`POST /api/mcp`) với **Scoped API Token (`tp_...`)** để AI Agent cài app, chẩn đoán lỗi, hay build & deploy mã nguồn (`tiny_deploy_source`) trực tiếp từ IDE thành web HTTPS (tự qua Security Shield & chụp bản Rollback)
+- ✨ **Zero-SSH Cho No-Code / Low-Code:** Ở chế độ Standalone (Caddy), tự động cấp domain HTTPS ngẫu nhiên `https://tp-<hex>.<ip>.sslip.io` qua `tiny panel-domain --auto` (hoặc tên miền riêng) và tạo **Magic MCP URL** (`tiny mcp-setup`) dán 1 dòng vào Antigravity / Cursor / Claude / n8n — không cần SSH key hay mua tên miền; siết HSTS, CSP, chặn spoofing `X-Real-Client-Ip`/`X-Forwarded-Proto`, rate-limit token brute-force, chặn CSRF `Origin`/`Sec-Fetch-Site: cross-site`, và tự động che `tp_...` trong mọi log
+- 🔌 **AI-Native MCP Server (`0 MB` RAM rỗi):** Cắm thẳng **Antigravity / Cursor / Claude Code / n8n** qua **Magic MCP URL** (`POST /api/mcp/<token>` chuẩn Streamable HTTP `2025-03-26`), HTTP Bearer (`POST /api/mcp`), hoặc SSH STDIO (`tiny mcp`) với **Scoped API Token (`tp_...`)** để AI Agent cài app, chẩn đoán lỗi, hay build & deploy mã nguồn (`tiny_deploy_source`) trực tiếp từ IDE thành web HTTPS (tự qua Security Shield & chụp bản Rollback)
 - 🧠 **Cẩm nang Nội bộ & Trí Nhớ Tự Học (`0 MB` RAM rảnh, `< 1 ms`):** Tích hợp sẵn hướng dẫn **18 ứng dụng**, **40+ bộ nhận diện lỗi Docker/SSL/DB**, **Bác sĩ Offline không cần API Key**, Micro-RAG tiết kiệm token, và **tự học qua SQLite** từ các ca sửa lỗi thành công trên VPS (tự che bí mật trước khi lưu)
 - 🛡️ **Khiên Bảo Mật Container (0 MB RAM):** Toàn bộ 18 template siết `no-new-privileges`, `pids_limit`, `cap_drop: NET_RAW`, mạng DB `internal: true`; chặn Compose nguy hiểm (`privileged`, `docker.sock`, `/etc`…); Caddy tự thêm Security Headers & **Khoá mật khẩu ngoài cửa (Basic Auth)**; UFW chặn SSRF Cloud Metadata
 - 📦 **Sao lưu & Khôi phục 1-Click:** Đóng gói cấu hình + volume thành file `.tar.gz` stream trực tiếp (tải về máy / upload khôi phục) mà không tốn RAM rảnh
@@ -41,10 +42,12 @@ Installer sẽ: tải binary đúng kiến trúc → **kiểm tra SHA-256** → 
 ```sh
 sudo tiny status                  # CPU/RAM/ổ đĩa + danh sách container
 sudo tiny logs <container> -f     # log realtime
+sudo tiny panel-domain --auto     # bật HTTPS tự động (sslip.io) cho Web UI
+sudo tiny mcp-setup               # tạo Magic MCP URL dán 1 dòng (không cần SSH)
 sudo tiny reset-password          # quên mật khẩu admin
 ```
 
-Panel chỉ lắng nghe `127.0.0.1:7878`. Truy cập từ máy bạn qua SSH tunnel:
+Ở chế độ **Standalone**, bộ cài tự bật HTTPS qua `https://tp-<hex>.<ip>.sslip.io` để mở thẳng trên trình duyệt. Với chế độ **Sidecar** (hoặc khi tắt domain panel), panel chỉ lắng nghe `127.0.0.1:7878` qua SSH tunnel:
 
 ```sh
 ssh -L 7878:127.0.0.1:7878 root@<IP-VPS>

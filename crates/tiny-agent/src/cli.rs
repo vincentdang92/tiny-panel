@@ -63,6 +63,8 @@ pub enum Command {
         #[command(subcommand)]
         cmd: DomainCmd,
     },
+    /// Chạy MCP server (JSON-RPC 2.0 qua stdin/stdout — dùng với SSH cho AI Agent)
+    Mcp,
     /// Đặt lại mật khẩu admin (huỷ mọi phiên đăng nhập)
     ResetPassword {
         /// Đổi luôn tên đăng nhập

@@ -345,6 +345,23 @@ export interface BackupRecord {
   created_at: number;
 }
 
+export type TokenScope = "read" | "deploy" | "admin";
+
+export interface ApiTokenRecord {
+  id: number;
+  name: string;
+  token_prefix: string;
+  scope: TokenScope;
+  created_at: number;
+  last_used_at: number | null;
+  expires_at: number | null;
+}
+
+export interface CreatedTokenResponse {
+  token: string;
+  record: ApiTokenRecord;
+}
+
 export class ApiErr extends Error {
   status: number;
   constructor(status: number, message: string) {

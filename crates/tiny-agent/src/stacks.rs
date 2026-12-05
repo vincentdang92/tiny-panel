@@ -1442,6 +1442,406 @@ pub async fn quick_deploy(
     })
 }
 
+// ---- Source-to-HTTPS deploy (MCP / Agent) ----
+
+const MAX_SOURCE_FILES: usize = 200;
+const MAX_SOURCE_INLINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SOURCE_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SOURCE_ARCHIVE_B64_BYTES: usize = 45 * 1024 * 1024;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SourceFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeploySourceRequest {
+    pub name: String,
+    #[serde(default)]
+    pub files: Vec<SourceFile>,
+    #[serde(default)]
+    pub archive_base64: Option<String>,
+    #[serde(default)]
+    pub compose_yml: Option<String>,
+    #[serde(default)]
+    pub env_text: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub mem_limit: Option<String>,
+    #[serde(default)]
+    pub volume_mount: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub force_dns: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeploySourceResult {
+    pub stack: String,
+    pub container: Option<String>,
+    pub url: Option<String>,
+    pub local_port: u16,
+    pub domain_error: Option<String>,
+    pub warnings: Vec<String>,
+    pub stateless: bool,
+    pub output: String,
+}
+
+/// Validates a relative source path to block traversal, drive prefixes, and special segments.
+pub fn validate_rel_source_path(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 180 {
+        bail!("Đường dẫn file mã nguồn trống hoặc quá dài");
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+    {
+        bail!("Đường dẫn mã nguồn không hợp lệ: '{trimmed}'");
+    }
+    let clean = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let mut pb = PathBuf::new();
+    for seg in clean.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("Đường dẫn mã nguồn không an toàn: '{trimmed}'");
+        }
+        pb.push(seg);
+    }
+    if pb.as_os_str().is_empty() {
+        bail!("Đường dẫn mã nguồn không hợp lệ");
+    }
+    Ok(pb)
+}
+
+/// Verifies a `.tar.gz` source bundle has no ZipSlip paths and no symlinks/hardlinks/devices.
+pub async fn verify_source_tar_safe(archive: &Path) -> Result<()> {
+    let verbose = Command::new("tar")
+        .arg("-tvzf")
+        .arg(archive)
+        .output()
+        .await
+        .context("không chạy được `tar -tvzf`")?;
+    if !verbose.status.success() {
+        bail!("File mã nguồn không phải định dạng .tar.gz hợp lệ");
+    }
+    for line in String::from_utf8_lossy(&verbose.stdout).lines() {
+        let t = line.trim_start();
+        if let Some(ftype) = t.chars().next() {
+            if matches!(ftype, 'l' | 'h' | 'b' | 'c' | 'p') {
+                bail!("Từ chối gói mã nguồn chứa symlink/hardlink hoặc device node");
+            }
+        }
+    }
+
+    let list = Command::new("tar")
+        .arg("-tzf")
+        .arg(archive)
+        .output()
+        .await
+        .context("không chạy được `tar -tzf`")?;
+    if !list.status.success() {
+        bail!("Không đọc được danh sách file trong .tar.gz");
+    }
+    let mut count = 0usize;
+    for entry in String::from_utf8_lossy(&list.stdout).lines() {
+        let mut clean = entry.trim();
+        clean = clean.strip_prefix("./").unwrap_or(clean);
+        clean = clean.trim_end_matches('/');
+        if clean.is_empty() || clean == "." {
+            continue;
+        }
+        let _ = validate_rel_source_path(clean)?;
+        count += 1;
+    }
+    if count == 0 {
+        bail!("Gói mã nguồn .tar.gz trống");
+    }
+    Ok(())
+}
+
+pub async fn deploy_source(
+    db: &Db,
+    docker: &DockerService,
+    data_dir: &Path,
+    mode: &str,
+    req: DeploySourceRequest,
+) -> Result<DeploySourceResult> {
+    let stack = validate_stack_name(&req.name)?;
+    let has_b64 = req
+        .archive_base64
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if req.files.is_empty() && !has_b64 {
+        bail!("Cần truyền danh sách `files` hoặc `archive_base64` (.tar.gz) chứa mã nguồn");
+    }
+    if req.files.len() > MAX_SOURCE_FILES {
+        bail!("Tối đa {MAX_SOURCE_FILES} file khi gửi inline; với dự án lớn hãy dùng `archive_base64`");
+    }
+
+    let internal_port = req.port.unwrap_or(3000);
+    if internal_port == 0 {
+        bail!("Cổng container không hợp lệ (1–65535)");
+    }
+    let mem_limit = validate_mem_limit(req.mem_limit.as_deref().unwrap_or("384m"))?;
+    let env_text = req.env_text.clone().unwrap_or_default();
+    if env_text.len() > MAX_ENV_BYTES {
+        bail!("Nội dung .env quá lớn");
+    }
+    let vol_mount = match req
+        .volume_mount
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(m) => {
+            if !m.starts_with('/') || m == "/" || m.contains("..") || m.contains(':') {
+                bail!("Đường dẫn `volume_mount` không hợp lệ (vd: /app/data)");
+            }
+            Some(m.to_string())
+        }
+        None => None,
+    };
+
+    let domain = match req
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(d) => {
+            if mode != "standalone" {
+                bail!("Gắn domain tự động chỉ khả dụng ở chế độ Standalone");
+            }
+            let d = caddy::validate_domain(d)?;
+            caddy::check_dns(&d, req.force_dns).await?;
+            Some(d)
+        }
+        None => None,
+    };
+
+    let dir = stack_dir(data_dir, &stack)?;
+    std::fs::create_dir_all(&dir)?;
+    set_mode(&dir, 0o700).ok();
+    if dir.join("compose.yml").is_file() {
+        let digests = docker.stack_image_digests(&stack).await;
+        snapshot_prev(&dir, Some(&digests));
+    }
+
+    let rand_hex = auth::hex(&auth::random_bytes::<6>()?);
+    let staging = dir.join(format!(".src-tmp-{rand_hex}"));
+    let tmp_tar = dir.join(format!(".src-{rand_hex}.tar.gz"));
+    std::fs::create_dir_all(&staging)?;
+    set_mode(&staging, 0o700).ok();
+
+    let stage_res: Result<()> = async {
+        if let Some(b64) = req
+            .archive_base64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if b64.len() > MAX_SOURCE_ARCHIVE_B64_BYTES {
+                bail!("Gói archive_base64 vượt quá giới hạn 32 MiB");
+            }
+            let bytes = tiny_core::base64::decode(b64).map_err(|e| anyhow!(e))?;
+            if bytes.len() > MAX_SOURCE_ARCHIVE_BYTES {
+                bail!("Gói mã nguồn sau giải mã vượt quá 32 MiB");
+            }
+            std::fs::write(&tmp_tar, &bytes)?;
+            verify_source_tar_safe(&tmp_tar).await?;
+            let ext = Command::new("tar")
+                .arg("-xzf")
+                .arg(&tmp_tar)
+                .args(["--no-same-owner", "--no-same-permissions", "-C"])
+                .arg(&staging)
+                .output()
+                .await
+                .context("không giải nén được mã nguồn bằng tar")?;
+            if !ext.status.success() {
+                bail!(
+                    "Giải nén mã nguồn thất bại: {}",
+                    String::from_utf8_lossy(&ext.stderr).trim()
+                );
+            }
+        }
+
+        let mut total_bytes = 0usize;
+        for f in &req.files {
+            if f.path.trim().ends_with('/') || f.path.trim().ends_with('\\') {
+                bail!("Đường dẫn file không hợp lệ: '{}'", f.path);
+            }
+            total_bytes += f.content.len();
+            if total_bytes > MAX_SOURCE_INLINE_BYTES {
+                bail!("Tổng kích thước các file inline vượt quá 8 MiB");
+            }
+            let rel = validate_rel_source_path(&f.path)?;
+            let dest = staging.join(&rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dest, f.content.as_bytes())?;
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = std::fs::remove_file(&tmp_tar);
+    if let Err(e) = stage_res {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    let src_dir = dir.join("src");
+    if src_dir.exists() {
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+    if let Err(e) = std::fs::rename(&staging, &src_dir) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e.into());
+    }
+
+    let local_port = pick_ports(1)[0];
+    let compose_yml = if let Some(raw_yaml) = req
+        .compose_yml
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw_yaml.len() > MAX_COMPOSE_BYTES {
+            bail!("Nội dung compose_yml quá lớn");
+        }
+        let replaced = raw_yaml.replace("{{PORT}}", &local_port.to_string());
+        tiny_core::compose::harden_compose(&replaced)
+    } else {
+        if !src_dir.join("Dockerfile").is_file() && !src_dir.join("dockerfile").is_file() {
+            bail!("Thiếu `Dockerfile` trong mã nguồn (hãy gửi kèm `Dockerfile` hoặc truyền `compose_yml`)");
+        }
+        let vol_name = format!("{}_data", stack.replace('-', "_"));
+        let env_block = if env_text.trim().is_empty() {
+            String::new()
+        } else {
+            "    env_file:\n      - .env\n".to_string()
+        };
+        let (svc_vol, top_vol) = match &vol_mount {
+            Some(m) => (
+                format!("    volumes:\n      - {vol_name}:{m}\n"),
+                format!("volumes:\n  {vol_name}:\n"),
+            ),
+            None => (String::new(), String::new()),
+        };
+        format!(
+            "services:\n\
+  app:\n\
+    build: ./src\n\
+    image: tinypanel-{stack}:latest\n\
+    restart: unless-stopped\n\
+    mem_limit: {mem_limit}\n\
+    pids_limit: 200\n\
+    cap_drop:\n\
+      - NET_RAW\n\
+    security_opt:\n\
+      - no-new-privileges:true\n\
+    ports:\n\
+      - \"127.0.0.1:{local_port}:{internal_port}\"\n\
+{env_block}{svc_vol}{top_vol}"
+        )
+    };
+
+    let sec = tiny_core::compose::inspect_compose_security(&compose_yml);
+    if !sec.blockers.is_empty() {
+        bail!(
+            "Chặn cấu hình không an toàn:\n- {}",
+            sec.blockers.join("\n- ")
+        );
+    }
+
+    std::fs::write(dir.join("compose.yml"), &compose_yml)?;
+    let env_path = dir.join(".env");
+    std::fs::write(&env_path, &env_text)?;
+    set_mode(&env_path, 0o600).ok();
+
+    let out = Command::new("docker")
+        .args([
+            "compose",
+            "-f",
+            "compose.yml",
+            "-p",
+            &stack,
+            "up",
+            "-d",
+            "--build",
+            "--remove-orphans",
+        ])
+        .current_dir(&dir)
+        .output()
+        .await
+        .context("không chạy được `docker compose up --build`")?;
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_string();
+
+    if !out.status.success() {
+        return Err(anyhow!("Build & deploy '{stack}' thất bại:\n{combined}"));
+    }
+
+    let mut container = None;
+    for _ in 0..20 {
+        container = docker.list(false).await.ok().and_then(|list| {
+            list.into_iter()
+                .find(|c| c.compose_project.as_deref() == Some(stack.as_str()) && c.is_running())
+                .map(|c| c.name)
+        });
+        if container.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let mut url = None;
+    let mut domain_error = None;
+    if let Some(d) = &domain {
+        match &container {
+            Some(c) => {
+                match caddy::add_domain(
+                    caddy::DEFAULT_ADMIN_URL,
+                    db,
+                    docker,
+                    d,
+                    c,
+                    internal_port,
+                    true,
+                )
+                .await
+                {
+                    Ok(rec) => url = Some(format!("https://{}", rec.domain)),
+                    Err(e) => domain_error = Some(e.to_string()),
+                }
+            }
+            None => domain_error = Some("Container chưa chạy để gắn domain".into()),
+        }
+    }
+
+    Ok(DeploySourceResult {
+        stack,
+        container,
+        url,
+        local_port,
+        domain_error,
+        warnings: sec.warnings,
+        stateless: sec.stateless,
+        output: combined,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1451,6 +1851,21 @@ mod tests {
         assert_eq!(validate_stack_name("My_App-1").unwrap(), "my_app-1");
         for bad in ["", "../etc", "a/b", "-bad", "a b", &"a".repeat(49)] {
             assert!(validate_stack_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn source_rel_path_blocks_traversal_and_absolute() {
+        assert_eq!(
+            validate_rel_source_path("./src/server.js").unwrap(),
+            PathBuf::from("src").join("server.js")
+        );
+        assert_eq!(
+            validate_rel_source_path("Dockerfile").unwrap(),
+            PathBuf::from("Dockerfile")
+        );
+        for bad in ["", "/etc/passwd", "../secret", "a/../b", "C:\\x", "a\0b"] {
+            assert!(validate_rel_source_path(bad).is_err(), "{bad:?}");
         }
     }
 

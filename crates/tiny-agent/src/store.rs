@@ -106,6 +106,19 @@ CREATE TABLE kb_learned (
 );
 CREATE INDEX kb_learned_rank ON kb_learned (verified_count DESC, updated_at DESC);
 "#,
+    r#"
+CREATE TABLE api_tokens (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    token_prefix TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    scope        TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER,
+    expires_at   INTEGER
+);
+CREATE INDEX api_tokens_hash ON api_tokens (token_hash);
+"#,
 ];
 
 pub fn now_unix() -> i64 {
@@ -206,6 +219,17 @@ pub struct LearnedKbInput {
     pub symptom: String,
     pub solution: String,
     pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiTokenRecord {
+    pub id: i64,
+    pub name: String,
+    pub token_prefix: String,
+    pub scope: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -795,6 +819,93 @@ impl Db {
             .execute("DELETE FROM kb_learned WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
+
+    // ---- scoped API tokens (MCP) ----
+
+    pub fn create_api_token(
+        &self,
+        name: &str,
+        token_prefix: &str,
+        token_hash: &str,
+        scope: &str,
+        expires_at: Option<i64>,
+    ) -> Result<ApiTokenRecord> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            bail!("Tên API token phải từ 1–64 ký tự");
+        }
+        if !matches!(scope, "read" | "deploy" | "admin") {
+            bail!("Quyền token không hợp lệ");
+        }
+        let now = now_unix();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO api_tokens (name, token_prefix, token_hash, scope, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![name, token_prefix, token_hash, scope, now, expires_at],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(ApiTokenRecord {
+            id,
+            name: name.to_string(),
+            token_prefix: token_prefix.to_string(),
+            scope: scope.to_string(),
+            created_at: now,
+            last_used_at: None,
+            expires_at,
+        })
+    }
+
+    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, token_prefix, scope, created_at, last_used_at, expires_at
+             FROM api_tokens ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_api_token)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn verify_api_token(&self, token_hash: &str, now: i64) -> Result<Option<ApiTokenRecord>> {
+        let conn = self.lock();
+        let rec: Option<ApiTokenRecord> = conn
+            .query_row(
+                "SELECT id, name, token_prefix, scope, created_at, last_used_at, expires_at
+                 FROM api_tokens
+                 WHERE token_hash = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
+                params![token_hash, now],
+                row_to_api_token,
+            )
+            .optional()?;
+        if let Some(mut r) = rec {
+            let _ = conn.execute(
+                "UPDATE api_tokens SET last_used_at = ?2 WHERE id = ?1",
+                params![r.id, now],
+            );
+            r.last_used_at = Some(now);
+            return Ok(Some(r));
+        }
+        Ok(None)
+    }
+
+    pub fn delete_api_token(&self, id: i64) -> Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM api_tokens WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+}
+
+fn row_to_api_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApiTokenRecord> {
+    Ok(ApiTokenRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        token_prefix: r.get(2)?,
+        scope: r.get(3)?,
+        created_at: r.get(4)?,
+        last_used_at: r.get(5)?,
+        expires_at: r.get(6)?,
+    })
 }
 
 fn row_to_learned_kb(r: &rusqlite::Row<'_>) -> rusqlite::Result<LearnedKbRecord> {
@@ -951,5 +1062,20 @@ mod tests {
             .unwrap());
         assert!(db.delete_kb_learned(rec1.id).unwrap());
         assert!(db.list_kb_learned(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn api_tokens_lifecycle_and_expiry() {
+        let db = Db::open_in_memory().unwrap();
+        let rec = db
+            .create_api_token("cursor-ide", "tp_Ab3DefG...", "hash1", "deploy", Some(200))
+            .unwrap();
+        assert_eq!(rec.scope, "deploy");
+        assert!(db.verify_api_token("hash1", 100).unwrap().is_some());
+        assert!(db.verify_api_token("hash1", 200).unwrap().is_none());
+        assert!(db.verify_api_token("unknown", 100).unwrap().is_none());
+        assert_eq!(db.list_api_tokens().unwrap().len(), 1);
+        assert!(db.delete_api_token(rec.id).unwrap());
+        assert!(db.list_api_tokens().unwrap().is_empty());
     }
 }

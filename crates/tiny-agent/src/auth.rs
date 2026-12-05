@@ -93,6 +93,75 @@ pub fn new_session_token() -> Result<(String, String)> {
     Ok((token, hash))
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenScope {
+    Read,
+    Deploy,
+    Admin,
+}
+
+impl TokenScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Deploy => "deploy",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn allows(self, required: Self) -> bool {
+        self >= required
+    }
+}
+
+impl std::str::FromStr for TokenScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read" => Ok(Self::Read),
+            "deploy" => Ok(Self::Deploy),
+            "admin" => Ok(Self::Admin),
+            other => Err(format!(
+                "Quyền token không hợp lệ: '{other}' (chỉ nhận read, deploy, admin)"
+            )),
+        }
+    }
+}
+
+/// Generates a scoped API token (`tp_...`) along with its display prefix and SHA-256 hash.
+pub fn new_api_token() -> Result<(String, String, String)> {
+    let limit = (256 / PASSWORD_ALPHABET.len() * PASSWORD_ALPHABET.len()) as u8;
+    let mut raw = String::with_capacity(35);
+    raw.push_str("tp_");
+    while raw.len() < 35 {
+        for b in random_bytes::<32>()? {
+            if b < limit && raw.len() < 35 {
+                raw.push(PASSWORD_ALPHABET[b as usize % PASSWORD_ALPHABET.len()] as char);
+            }
+        }
+    }
+    let prefix = format!("{}...", &raw[..10]);
+    let hash = sha256_hex(raw.as_bytes());
+    Ok((raw, prefix, hash))
+}
+
+pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let tok = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))?
+        .trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
 pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)

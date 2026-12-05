@@ -221,6 +221,52 @@ export interface QuickDeployRequest {
   name?: string;
   domain?: string;
   force_dns?: boolean;
+  lang?: string;
+}
+
+export interface KbPlaybookView {
+  id: string;
+  name: string;
+  default_login: string;
+  volumes: string;
+  quick_steps: string[];
+  tips: string;
+}
+
+export interface KbCard {
+  id: string;
+  kind: "playbook" | "symptom" | string;
+  tag: string;
+  title: string;
+  summary: string;
+  steps: string[];
+  tips: string | null;
+  suggest_clean: boolean;
+}
+
+export interface LearnedKbRecord {
+  id: number;
+  fingerprint: string;
+  app_hint: string;
+  title: string;
+  symptom: string;
+  solution: string;
+  source: string;
+  verified_count: number;
+  created_at: number;
+  updated_at: number;
+  last_hit_at: number;
+}
+
+export interface KbResponse {
+  static_cards: KbCard[];
+  playbooks: KbPlaybookView[];
+  learned: LearnedKbRecord[];
+  stats: {
+    playbooks: number;
+    symptoms: number;
+    learned: number;
+  };
 }
 
 export interface QuickDeployResult {
@@ -230,6 +276,7 @@ export interface QuickDeployResult {
   url: string | null;
   local_port: number;
   domain_error: string | null;
+  playbook?: KbPlaybookView | null;
 }
 
 export interface ChatMsg {

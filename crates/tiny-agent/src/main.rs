@@ -10,6 +10,7 @@ mod cli;
 mod commands;
 mod docker;
 mod guard;
+mod learn;
 mod metrics;
 mod server;
 mod stacks;

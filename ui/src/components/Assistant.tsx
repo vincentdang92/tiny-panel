@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   AlertCircle,
+  BookmarkPlus,
   CheckCircle2,
   ExternalLink,
   MessageSquare,
@@ -55,6 +56,7 @@ export function Assistant({ open, onClose, containers, onRefresh, onOpenAiSettin
   const [entries, setEntries] = useState<Entry[]>([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [savedEntryIds, setSavedEntryIds] = useState<Record<number, boolean>>({});
   const nextId = useRef(1);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -171,6 +173,29 @@ export function Assistant({ open, onClose, containers, onRefresh, onOpenAiSettin
     );
   }
 
+  async function rememberEntry(idx: number, entry: Entry) {
+    if (savedEntryIds[entry.id]) return;
+    const prevUser = [...entries.slice(0, idx)].reverse().find((x) => x.role === "user");
+    const question = prevUser?.content?.trim() || entry.content.slice(0, 80);
+    try {
+      await api("/api/kb/learned", {
+        method: "POST",
+        body: JSON.stringify({
+          title: question.slice(0, 120),
+          symptom: question,
+          solution: entry.content,
+          app_hint: "",
+          source: "chat_feedback",
+          fingerprint: "",
+        }),
+      });
+      setSavedEntryIds((prev) => ({ ...prev, [entry.id]: true }));
+      ui.toast("ok", t.kbSavedOk);
+    } catch (e) {
+      ui.toast("err", e instanceof ApiErr ? e.message : "Error");
+    }
+  }
+
   return (
     <div
       class="fixed inset-0 z-40 flex justify-end bg-black/60 backdrop-blur-xs"
@@ -235,7 +260,7 @@ export function Assistant({ open, onClose, containers, onRefresh, onOpenAiSettin
             </div>
           )}
 
-          {entries.map((e) => (
+          {entries.map((e, idx) => (
             <div
               key={e.id}
               class={`flex flex-col ${e.role === "user" ? "items-end" : "items-start"} space-y-2`}
@@ -250,19 +275,36 @@ export function Assistant({ open, onClose, containers, onRefresh, onOpenAiSettin
                 {e.content}
               </div>
 
-              {e.role === "assistant" && e.fallback && (
-                <div class="flex items-center gap-2 text-[11px] text-zinc-500 px-1">
-                  <span>{t.assistantFallbackBadge}</span>
+              {e.role === "assistant" && (
+                <div class="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 px-1">
                   <button
                     type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenAiSettings();
-                    }}
-                    class="inline-flex items-center gap-1 text-emerald-400 hover:underline cursor-pointer"
+                    disabled={savedEntryIds[e.id]}
+                    onClick={() => rememberEntry(idx, e)}
+                    class={`inline-flex items-center gap-1 cursor-pointer ${
+                      savedEntryIds[e.id]
+                        ? "text-emerald-400"
+                        : "text-zinc-400 hover:text-emerald-300"
+                    }`}
                   >
-                    <Sparkles size={11} /> {t.configureAiLink}
+                    <BookmarkPlus size={11} />
+                    {savedEntryIds[e.id] ? t.savedFixDone : t.rememberAnswerBtn}
                   </button>
+                  {e.fallback && (
+                    <>
+                      <span>· {t.assistantFallbackBadge}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenAiSettings();
+                        }}
+                        class="inline-flex items-center gap-1 text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        <Sparkles size={11} /> {t.configureAiLink}
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
 

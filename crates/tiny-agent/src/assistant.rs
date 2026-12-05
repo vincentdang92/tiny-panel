@@ -304,6 +304,7 @@ pub async fn execute(a: &PlannedAction, env: &Env<'_>, ctx: &Ctx, lang: &str) ->
                     name: name.clone(),
                     domain: domain.clone(),
                     force_dns: false,
+                    lang: Some(lang.to_string()),
                 },
             )
             .await?;
@@ -393,25 +394,53 @@ pub async fn execute(a: &PlannedAction, env: &Env<'_>, ctx: &Ctx, lang: &str) ->
                 .find_container(container)
                 .map(|c| c.name.clone())
                 .ok_or_else(|| anyhow!("container not found"))?;
-            let cfg = ai::load_config(env.db)?.filter(ai_usable).ok_or_else(|| {
-                anyhow!(if vi {
-                    "Chưa cấu hình AI"
-                } else {
-                    "AI is not configured"
-                })
-            })?;
             let dctx = env.docker.diagnostic_context(&name).await?;
-            let reply = ai::diagnose(&cfg, &dctx).await?;
-            let _ = env.db.save_diagnosis(
-                &name,
-                &dctx.container,
-                cfg.provider.as_str(),
-                &cfg.model,
-                dctx.exit_code,
-                dctx.oom_killed,
-                &reply,
+            let query = format!(
+                "{} {} {}",
+                dctx.image,
+                dctx.exit_code.unwrap_or_default(),
+                dctx.log.tail.join(" ")
             );
-            Ok(reply)
+            let learned_hits: Vec<tiny_core::kb::LearnedHit> = env
+                .db
+                .search_kb_learned(&query, Some(&dctx.image), 2)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| tiny_core::kb::LearnedHit {
+                    title: r.title,
+                    symptom: r.symptom,
+                    solution: r.solution,
+                    verified_count: r.verified_count,
+                })
+                .collect();
+
+            if let Some(cfg) = ai::load_config(env.db)?.filter(ai_usable) {
+                let rag =
+                    tiny_core::kb::micro_rag_block(&query, Some(&dctx.image), &learned_hits, lang);
+                let reply = ai::diagnose_with_rag(&cfg, &dctx, &rag, lang).await?;
+                let _ = env.db.save_diagnosis(
+                    &name,
+                    &dctx.container,
+                    cfg.provider.as_str(),
+                    &cfg.model,
+                    dctx.exit_code,
+                    dctx.oom_killed,
+                    &reply,
+                );
+                Ok(reply)
+            } else {
+                let reply = tiny_core::kb::format_local_diagnosis(&dctx, lang, &learned_hits);
+                let _ = env.db.save_diagnosis(
+                    &name,
+                    &dctx.container,
+                    "local-kb",
+                    "offline-v1",
+                    dctx.exit_code,
+                    dctx.oom_killed,
+                    &reply,
+                );
+                Ok(reply)
+            }
         }
     }
 }
@@ -614,8 +643,13 @@ fn match_template(msg_lower: &str) -> Option<&'static stacks::TplDef> {
     None
 }
 
-/// Tiny rule-based understanding used when no AI key is configured.
-pub fn fallback_plan(msg: &str, ctx: &Ctx, lang: &str) -> (String, Vec<PlanItem>) {
+/// Tiny rule-based understanding + Instant KB lookup when no AI key is configured.
+pub fn fallback_plan_with_kb(
+    msg: &str,
+    ctx: &Ctx,
+    learned: &[tiny_core::kb::LearnedHit],
+    lang: &str,
+) -> (String, Vec<PlanItem>) {
     let vi = lang != "en";
     let m = msg.to_lowercase();
     let mut actions: Vec<PlannedAction> = Vec::new();
@@ -683,7 +717,7 @@ pub fn fallback_plan(msg: &str, ctx: &Ctx, lang: &str) -> (String, Vec<PlanItem>
         }
     }
 
-    let items: Vec<PlanItem> = actions
+    let mut items: Vec<PlanItem> = actions
         .into_iter()
         .filter_map(|a| {
             validate(&a, ctx, lang)
@@ -694,9 +728,55 @@ pub fn fallback_plan(msg: &str, ctx: &Ctx, lang: &str) -> (String, Vec<PlanItem>
 
     let note = tr(
         vi,
-        "(Chưa cấu hình AI nên mình chỉ hiểu lệnh đơn giản. Vào Cài đặt AI để chat tự do.)".into(),
-        "(AI is not configured, so I only understand simple commands. Open AI Settings for free-form chat.)".into(),
+        "(Chưa cấu hình AI nên mình dùng Cẩm nang nội bộ & lệnh nhanh. Vào Cài đặt AI để chat tự do.)".into(),
+        "(AI is not configured, so I am using the built-in Knowledge Base & quick commands. Open AI Settings for free-form chat.)".into(),
     );
+
+    if items.is_empty() {
+        let cards = tiny_core::kb::search_static(msg, lang, 2);
+        if !learned.is_empty() || !cards.is_empty() {
+            let mut reply = String::new();
+            if let Some(mem) = learned.first() {
+                reply.push_str(&tr(
+                    vi,
+                    format!(
+                        "🧠 Kinh nghiệm đã học trên VPS này — {} (đã xác minh {}x):\n{}",
+                        mem.title, mem.verified_count, mem.solution
+                    ),
+                    format!(
+                        "🧠 Learned on this VPS — {} (verified {}x):\n{}",
+                        mem.title, mem.verified_count, mem.solution
+                    ),
+                ));
+            }
+            if let Some(card) = cards.first() {
+                if !reply.is_empty() {
+                    reply.push_str("\n\n");
+                }
+                reply.push_str(&format!("📖 **{}**\n{}", card.title, card.summary));
+                if !card.steps.is_empty() {
+                    reply.push('\n');
+                    for (i, step) in card.steps.iter().enumerate() {
+                        reply.push_str(&format!("{}. {step}\n", i + 1));
+                    }
+                }
+                if let Some(tip) = &card.tips {
+                    reply.push_str(&tr(vi, format!("💡 {tip}"), format!("💡 {tip}")));
+                }
+                if card.suggest_clean {
+                    if let Ok(summary) = validate(&PlannedAction::CleanDocker, ctx, lang) {
+                        items.push(PlanItem {
+                            action: PlannedAction::CleanDocker,
+                            summary,
+                        });
+                    }
+                }
+            }
+            reply.push_str(&format!("\n\n{note}"));
+            return (reply, items);
+        }
+    }
+
     let reply = if items.is_empty() {
         tr(
             vi,
@@ -713,6 +793,11 @@ pub fn fallback_plan(msg: &str, ctx: &Ctx, lang: &str) -> (String, Vec<PlanItem>
     (reply, items)
 }
 
+#[cfg(test)]
+pub fn fallback_plan(msg: &str, ctx: &Ctx, lang: &str) -> (String, Vec<PlanItem>) {
+    fallback_plan_with_kb(msg, ctx, &[], lang)
+}
+
 fn clean_text(s: &str) -> String {
     s.chars().take(MAX_MSG_CHARS).collect()
 }
@@ -725,10 +810,24 @@ pub async fn chat(
 ) -> Result<ChatReply> {
     let message = clean_text(message);
     let ctx = Ctx::load(env).await;
+    let learned_recs = env
+        .db
+        .search_kb_learned(&message, None, 2)
+        .unwrap_or_default();
+    let learned_hits: Vec<tiny_core::kb::LearnedHit> = learned_recs
+        .into_iter()
+        .map(|r| tiny_core::kb::LearnedHit {
+            title: r.title,
+            symptom: r.symptom,
+            solution: r.solution,
+            verified_count: r.verified_count,
+        })
+        .collect();
+
     let cfg = ai::load_config(env.db)?.filter(ai_usable);
 
     let Some(cfg) = cfg else {
-        let (reply, actions) = fallback_plan(&message, &ctx, lang);
+        let (reply, actions) = fallback_plan_with_kb(&message, &ctx, &learned_hits, lang);
         return Ok(ChatReply {
             reply,
             actions,
@@ -746,8 +845,16 @@ pub async fn chat(
         };
         transcript.push_str(&format!("{who}: {}\n", clean_text(&m.content)));
     }
+    let rag = tiny_core::kb::micro_rag_block(&message, None, &learned_hits, lang);
+    let rag_section = if rag.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nKnowledge Base Reference (use these exact TinyPanel steps if relevant):\n{rag}"
+        )
+    };
     let user_prompt = format!(
-        "Current VPS state:\n{}\n\nConversation:\n{transcript}User: {message}\n\nRespond with the JSON object now.",
+        "Current VPS state:\n{}{rag_section}\n\nConversation:\n{transcript}User: {message}\n\nRespond with the JSON object now.",
         wrap_untrusted(&snapshot(env, &ctx))
     );
 

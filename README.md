@@ -1,8 +1,9 @@
 # TinyPanel
 
-> Panel Docker siêu nhẹ cho VPS 1GB, dành cho cả người no-code / low-code. **Phiên bản v0.4.0 — Khiên Bảo Mật Container, Sao lưu 1-Click & Quản lý Stack trực quan.**
+> Panel Docker siêu nhẹ cho VPS 1GB, dành cho cả người no-code / low-code. **Phiên bản v0.5.0 — Knowledge Base Cố Định, Trí Nhớ Tự Học & Bác Sĩ Offline `< 1 ms`.**
 
 - 🪶 Một file binary tĩnh ~5MB, **RAM ~5MB** khi chạy (bản release)
+- 🧠 **Cẩm nang Nội bộ & Trí Nhớ Tự Học (`0 MB` RAM rảnh, `< 1 ms`):** Tích hợp sẵn hướng dẫn **18 ứng dụng**, **40+ bộ nhận diện lỗi Docker/SSL/DB**, **Bác sĩ Offline không cần API Key**, Micro-RAG tiết kiệm token, và **tự học qua SQLite** từ các ca sửa lỗi thành công trên VPS (tự che bí mật trước khi lưu)
 - 🛡️ **Khiên Bảo Mật Container (0 MB RAM):** Toàn bộ 18 template siết `no-new-privileges`, `pids_limit`, `cap_drop: NET_RAW`, mạng DB `internal: true`; chặn Compose nguy hiểm (`privileged`, `docker.sock`, `/etc`…); Caddy tự thêm Security Headers & **Khoá mật khẩu ngoài cửa (Basic Auth)**; UFW chặn SSRF Cloud Metadata
 - 📦 **Sao lưu & Khôi phục 1-Click:** Đóng gói cấu hình + volume thành file `.tar.gz` stream trực tiếp (tải về máy / upload khôi phục) mà không tốn RAM rảnh
 - 🎛️ **Quản lý Stack không cần YAML:** Xem/chỉnh `.env` ẩn-hiện mật khẩu, đổi giới hạn RAM, **Cập nhật & Hoàn tác (Rollback)** 1-click

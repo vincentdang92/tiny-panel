@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   Bell,
+  BookOpen,
   Box,
   FileClock,
   Globe,
@@ -46,10 +47,11 @@ import { AiSettings } from "./components/AiSettings";
 import { Alerts } from "./components/Alerts";
 import { Clean } from "./components/Clean";
 import { Backups } from "./components/Backups";
+import { KnowledgeBase } from "./components/KnowledgeBase";
 import { PasswordModal } from "./components/PasswordModal";
 import { ConfirmDialog, ToastStack, UiContext, type ConfirmOptions, type ToastItem } from "./components/UiKit";
 
-type Tab = "dashboard" | "apps" | "containers" | "domains" | "backups" | "alerts" | "clean" | "audit" | "settings";
+type Tab = "dashboard" | "apps" | "kb" | "containers" | "domains" | "backups" | "alerts" | "clean" | "audit" | "settings";
 
 const SIDEBAR_KEY = "tiny_sidebar_collapsed";
 
@@ -215,6 +217,7 @@ export function App() {
       items: [
         { id: "dashboard", label: t.navDashboard, Icon: Activity, badge: null },
         { id: "apps", label: t.navApps, Icon: LayoutGrid, badge: "18" },
+        { id: "kb", label: t.navKb, Icon: BookOpen, badge: null },
       ],
     },
     {
@@ -534,6 +537,7 @@ export function App() {
                     onOpenContainers={() => selectTab("containers")}
                   />
                 )}
+                {tab === "kb" && <KnowledgeBase />}
                 {tab === "containers" && (
                   <Containers
                     containers={containers}

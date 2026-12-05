@@ -2,6 +2,9 @@ import { useEffect, useState } from "preact/hooks";
 import {
   Archive,
   ArrowUpCircle,
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   EyeOff,
@@ -17,6 +20,8 @@ import {
   api,
   ApiErr,
   type BackupRecord,
+  type KbPlaybookView,
+  type KbResponse,
   type StackEnvItem,
   type StackInfo,
   type StackUpdateResult,
@@ -34,7 +39,7 @@ interface Props {
 const RAM_PRESETS = ["128m", "256m", "384m", "512m", "768m", "1024m"];
 
 export function StackDrawer({ stack, onClose, onUpdated, onEditYaml }: Props) {
-  const { t } = useT();
+  const { lang, t } = useT();
   const ui = useUi();
 
   const [envItems, setEnvItems] = useState<StackEnvItem[]>(stack.env_items);
@@ -45,12 +50,31 @@ export function StackDrawer({ stack, onClose, onUpdated, onEditYaml }: Props) {
   const [rollingBack, setRollingBack] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [hasRollback, setHasRollback] = useState(stack.has_rollback);
+  const [playbook, setPlaybook] = useState<KbPlaybookView | null>(null);
+  const [pbOpen, setPbOpen] = useState(false);
 
   useEffect(() => {
     setEnvItems(stack.env_items);
     setMemLimit(stack.mem_limit ?? "256m");
     setHasRollback(stack.has_rollback);
   }, [stack]);
+
+  useEffect(() => {
+    api<KbResponse>(`/api/kb?lang=${lang}`)
+      .then((res) => {
+        const sLow = stack.name.toLowerCase();
+        const yLow = stack.compose_yml.toLowerCase();
+        const matched = res.playbooks.find(
+          (p) =>
+            sLow === p.id ||
+            sLow.startsWith(`${p.id}-`) ||
+            sLow.startsWith(`${p.id}_`) ||
+            yLow.includes(p.id)
+        );
+        setPlaybook(matched ?? null);
+      })
+      .catch(() => {});
+  }, [stack.name, stack.compose_yml, lang]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -162,6 +186,43 @@ export function StackDrawer({ stack, onClose, onUpdated, onEditYaml }: Props) {
 
         <form onSubmit={saveConfig} class="flex-1 flex flex-col min-h-0">
           <div class="flex-1 overflow-y-auto p-5 space-y-5">
+            {playbook && (
+              <div class="rounded-xl border border-sky-500/25 bg-sky-500/8 p-3.5 space-y-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setPbOpen((v) => !v)}
+                  class="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                >
+                  <span class="font-semibold text-sky-300 flex items-center gap-1.5">
+                    <BookOpen size={13} /> {t.quickStartTitle} · {playbook.name}
+                  </span>
+                  {pbOpen ? (
+                    <ChevronUp size={14} class="text-sky-300" />
+                  ) : (
+                    <ChevronDown size={14} class="text-sky-300" />
+                  )}
+                </button>
+                <p class="text-[11px] text-zinc-200 leading-relaxed">
+                  <span class="text-zinc-400">{t.defaultLoginLabel}</span> {playbook.default_login}
+                </p>
+                {pbOpen && (
+                  <div class="space-y-2 pt-2 border-t border-sky-500/20">
+                    <div class="text-[11px] text-zinc-300">
+                      <span class="text-zinc-400">{t.persistentDataLabel}</span> {playbook.volumes}
+                    </div>
+                    <ol class="space-y-1 text-[11px] text-zinc-300 list-decimal list-inside">
+                      {playbook.quick_steps.map((st, idx) => (
+                        <li key={idx}>{st}</li>
+                      ))}
+                    </ol>
+                    <p class="text-[11px] text-zinc-400">
+                      <span class="text-amber-300 font-medium">{t.proTipLabel}</span> {playbook.tips}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Update, Rollback & Backup card */}
             <div class="tp-card p-4 space-y-3">
               <div class="text-xs font-semibold text-zinc-200">{t.updateRollbackTitle}</div>

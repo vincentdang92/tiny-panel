@@ -361,6 +361,19 @@ fn is_sensitive_host_path(src: &str) -> bool {
         .any(|pre| p == *pre || p.starts_with(&format!("{pre}/")))
 }
 
+fn is_unsafe_build_context(raw: &str) -> bool {
+    let p = strip_quotes(raw);
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.starts_with('\\')
+        || p.starts_with('~')
+        || p.contains(':')
+    {
+        return true;
+    }
+    p.split(['/', '\\']).any(|seg| seg == "..")
+}
+
 /// Inspects a `compose.yml` string for container-escape risks and missing resource/network guards.
 pub fn inspect_compose_security(compose_yml: &str) -> SecurityReport {
     let mut report = SecurityReport::default();
@@ -418,6 +431,18 @@ pub fn inspect_compose_security(compose_yml: &str) -> SecurityReport {
             has_no_new_privs = true;
         }
 
+        if lower == "build:" || lower.starts_with("build:") {
+            let rest = trimmed["build:".len()..].trim();
+            if rest.is_empty() {
+                section = Some(("build", indent));
+            } else if is_unsafe_build_context(rest) {
+                let val = strip_quotes(rest);
+                report.blockers.push(format!(
+                    "Cấm build context trỏ ra ngoài thư mục stack ('{val}')."
+                ));
+            }
+            continue;
+        }
         if lower == "ports:" || lower.starts_with("ports:") {
             section = Some(("ports", indent));
             continue;
@@ -444,6 +469,17 @@ pub fn inspect_compose_security(compose_yml: &str) -> SecurityReport {
 
         if let Some((sec, _)) = section {
             match sec {
+                "build" => {
+                    if lower.starts_with("context:") {
+                        let rest = trimmed["context:".len()..].trim();
+                        if is_unsafe_build_context(rest) {
+                            let val = strip_quotes(rest);
+                            report.blockers.push(format!(
+                                "Cấm build context trỏ ra ngoài thư mục stack ('{val}')."
+                            ));
+                        }
+                    }
+                }
                 "ports" if trimmed.starts_with('-') => {
                     let val = trimmed.trim_start_matches('-').trim();
                     if is_public_port_mapping(val) {
@@ -714,12 +750,24 @@ pub fn harden_compose(compose_yml: &str) -> String {
 
         out.push((*line).to_string());
 
-        if in_services && trimmed.to_ascii_lowercase().starts_with("image:") {
-            if let Some(&(s, _)) = svc_ranges.iter().find(|&&(s, e)| idx >= s && idx < e) {
-                if !injected_svc.contains(&s) {
+        if in_services {
+            if let Some(&(s, e)) = svc_ranges.iter().find(|&&(s, e)| idx >= s && idx < e) {
+                let svc_has_image = lines[s..e]
+                    .iter()
+                    .any(|l| l.trim().to_ascii_lowercase().starts_with("image:"));
+                let trigger = if svc_has_image {
+                    trimmed.to_ascii_lowercase().starts_with("image:")
+                } else {
+                    idx == s
+                };
+                if trigger && !injected_svc.contains(&s) {
                     injected_svc.push(s);
                     if let Some((has_mem, has_pids, has_nnp)) = svc_flags(idx) {
-                        let pad = " ".repeat(indent);
+                        let pad = if svc_has_image {
+                            " ".repeat(indent)
+                        } else {
+                            " ".repeat(indent + 2)
+                        };
                         if !has_mem {
                             out.push(format!("{pad}mem_limit: 256m"));
                         }
@@ -836,5 +884,40 @@ mod tests {
         let custom_bind = "services:\n  web:\n    image: nginx:alpine\n    mem_limit: 64m\n    pids_limit: 200\n    security_opt:\n      - no-new-privileges:true\n    volumes:\n      - /srv/site:/var/www/html\n";
         let rep3 = inspect_compose_security(custom_bind);
         assert!(rep3.blockers.is_empty() && !rep3.stateless, "{rep3:?}");
+    }
+
+    #[test]
+    fn build_context_security_and_hardening_without_image() {
+        for bad in [
+            "services:\n  app:\n    build: /etc\n",
+            "services:\n  app:\n    build: ../secret\n",
+            "services:\n  app:\n    build:\n      context: /var/lib/tinypanel\n",
+        ] {
+            let rep = inspect_compose_security(bad);
+            assert!(!rep.blockers.is_empty(), "{bad}");
+        }
+
+        let safe_build = r#"services:
+  app:
+    build: ./src
+    ports:
+      - "3000:3000"
+    volumes:
+      - app_data:/data
+volumes:
+  app_data:
+"#;
+        let rep = inspect_compose_security(safe_build);
+        assert!(rep.blockers.is_empty(), "{rep:?}");
+        let hardened = harden_compose(safe_build);
+        assert!(hardened.contains("\"127.0.0.1:3000:3000\""), "{hardened}");
+        assert!(hardened.contains("mem_limit: 256m"), "{hardened}");
+        assert!(hardened.contains("pids_limit: 200"), "{hardened}");
+        assert!(hardened.contains("no-new-privileges:true"), "{hardened}");
+        let rep2 = inspect_compose_security(&hardened);
+        assert!(
+            rep2.blockers.is_empty() && rep2.warnings.is_empty(),
+            "{rep2:?}"
+        );
     }
 }

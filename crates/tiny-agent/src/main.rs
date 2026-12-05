@@ -11,6 +11,7 @@ mod commands;
 mod docker;
 mod guard;
 mod learn;
+mod mcp;
 mod metrics;
 mod server;
 mod stacks;
@@ -25,13 +26,18 @@ use cli::{Cli, Command, DomainCmd};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if matches!(cli.command, Command::Mcp) {
+        // Keep stdout clean for MCP JSON-RPC frames.
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
     match cli.command {
         Command::Serve {
             bind,
@@ -78,6 +84,7 @@ async fn main() -> Result<()> {
             }
             DomainCmd::Ls => commands::domain_ls(&cli.data_dir).await,
         },
+        Command::Mcp => mcp::run_stdio(cli.data_dir, cli.mode).await,
         Command::Uninstall => not_yet("uninstall", "F1"),
     }
 }

@@ -3,6 +3,7 @@
 //! Everything in this crate must be pure (no I/O) so it is easy to unit test
 //! and safe to reuse from the agent, the CLI and future cloud services.
 
+pub mod base64;
 pub mod compose;
 pub mod diagnose;
 pub mod format;

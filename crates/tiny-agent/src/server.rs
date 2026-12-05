@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::ai::{self, AiConfigUpdate, AiConfigView};
 use crate::alerts::{self, AlertsConfigUpdate, AlertsConfigView};
 use crate::assistant::{self, ActionResult, ChatMsg, ChatReply, PlannedAction};
-use crate::auth::{self, sha256_hex, RateLimiter, SESSION_COOKIE, SESSION_TTL_SECS};
+use crate::auth::{self, sha256_hex, RateLimiter, TokenScope, SESSION_COOKIE, SESSION_TTL_SECS};
 use crate::backup::{self, BackupRecord};
 use crate::caddy;
 use crate::commands;
@@ -32,11 +32,12 @@ use crate::docker::{
 };
 use crate::guard;
 use crate::learn::IncidentTracker;
+use crate::mcp::{self, McpContext};
 use crate::metrics::{self, HistoryPoint, MetricsStore, Snapshot, LIVE_INTERVAL};
-use crate::stacks::{self, AppTemplate, DeployStackRequest, StackInfo};
+use crate::stacks::{self, AppTemplate, DeploySourceRequest, DeployStackRequest, StackInfo};
 use crate::store::{
-    now_unix, AlertRecord, AuditCheck, AuditEntry, Db, DiagnosisRecord, DomainRecord,
-    LearnedKbInput, LearnedKbRecord,
+    now_unix, AlertRecord, ApiTokenRecord, AuditCheck, AuditEntry, Db, DiagnosisRecord,
+    DomainRecord, LearnedKbInput, LearnedKbRecord,
 };
 use crate::ui;
 
@@ -173,7 +174,13 @@ pub fn router(state: AppState) -> Router {
             "/api/kb/learned/{id}",
             axum::routing::put(update_kb_learned).delete(delete_kb_learned),
         )
+        .route("/api/tokens", get(list_api_tokens).post(create_api_token))
+        .route("/api/tokens/{id}", axum::routing::delete(delete_api_token))
         .route("/api/stacks", get(list_stacks).post(deploy_stack))
+        .route(
+            "/api/stacks/{name}/source",
+            post(deploy_source_http).layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
         .route("/api/stacks/{name}", axum::routing::delete(delete_stack))
         .route(
             "/api/stacks/{name}/config",
@@ -201,6 +208,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/auth/login", post(login))
         .route("/api/auth/status", get(auth_status))
+        .route(
+            "/api/mcp",
+            post(mcp_http).layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
         .merge(protected)
         .fallback(ui::serve_asset)
         .layer(middleware::from_fn_with_state(state.clone(), guard_layer))
@@ -211,7 +222,10 @@ async fn guard_layer(State(st): State<AppState>, req: Request, next: Next) -> Re
     let headers = req.headers();
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    if !guard::is_allowed(host, origin, &st.allowed_hosts) {
+    let mcp_bearer = req.uri().path() == "/api/mcp"
+        && origin.is_none()
+        && auth::bearer_token(headers).is_some_and(|t| t.starts_with("tp_"));
+    if !mcp_bearer && !guard::is_allowed(host, origin, &st.allowed_hosts) {
         return ApiError::new(StatusCode::FORBIDDEN, "Host/Origin không được phép").into_response();
     }
     next.run(req).await
@@ -1575,6 +1589,130 @@ async fn delete_kb_learned(
     Ok(Json(json!({ "ok": deleted })))
 }
 
+// ---- API tokens, source deploy & HTTP MCP ----
+
+async fn list_api_tokens(
+    State(st): State<AppState>,
+) -> Result<Json<Vec<ApiTokenRecord>>, ApiError> {
+    Ok(Json(st.db.list_api_tokens()?))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTokenRequest {
+    name: String,
+    scope: TokenScope,
+    #[serde(default)]
+    ttl_days: Option<u64>,
+}
+
+async fn create_api_token(
+    State(st): State<AppState>,
+    Json(body): Json<CreateTokenRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let (raw_token, prefix, hash) = auth::new_api_token()?;
+    let expires_at = body
+        .ttl_days
+        .filter(|&d| d > 0)
+        .map(|d| now_unix() + (d.min(3650) as i64) * 86_400);
+    let rec = st
+        .db
+        .create_api_token(&body.name, &prefix, &hash, body.scope.as_str(), expires_at)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "api_token_created",
+        Some(&rec.name),
+        Some(&rec.scope),
+    );
+    Ok(Json(json!({
+        "token": raw_token,
+        "record": rec,
+    })))
+}
+
+async fn delete_api_token(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let deleted = st.db.delete_api_token(id)?;
+    if deleted {
+        st.db.audit_best_effort(
+            &current_actor(&st),
+            "api_token_revoked",
+            Some(&id.to_string()),
+            None,
+        );
+    }
+    Ok(Json(json!({ "ok": deleted })))
+}
+
+async fn deploy_source_http(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(mut body): Json<DeploySourceRequest>,
+) -> Result<Json<stacks::DeploySourceResult>, ApiError> {
+    body.name = name.clone();
+    let mode = st.current_mode();
+    let res = stacks::deploy_source(&st.db, &st.docker, &st.data_dir, &mode, body)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.learner.spawn_verify_resolution(
+        st.db.clone(),
+        st.docker.clone(),
+        name,
+        "Build & deploy mã nguồn từ API",
+    );
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "source_deploy",
+        Some(&res.stack),
+        res.url.as_deref(),
+    );
+    Ok(Json(res))
+}
+
+async fn mcp_http(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let (scope, actor) = if let Some(tok) = auth::bearer_token(&headers) {
+        let hash = sha256_hex(tok.as_bytes());
+        let Some(rec) = st.db.verify_api_token(&hash, now_unix())? else {
+            return Ok(unauthorized());
+        };
+        let scope = rec
+            .scope
+            .parse::<TokenScope>()
+            .map_err(|e| ApiError::new(StatusCode::FORBIDDEN, e))?;
+        (scope, format!("mcp:{}", rec.name))
+    } else if let Some(tok) = auth::cookie_value(&headers, SESSION_COOKIE) {
+        let hash = sha256_hex(tok.as_bytes());
+        if !st.db.session_valid(&hash, now_unix())? {
+            return Ok(unauthorized());
+        }
+        (TokenScope::Admin, current_actor(&st))
+    } else {
+        return Ok(unauthorized());
+    };
+
+    let ctx = McpContext {
+        db: st.db.clone(),
+        docker: st.docker.clone(),
+        data_dir: (*st.data_dir).clone(),
+        mode: st.current_mode(),
+        metrics: Some(st.metrics.clone()),
+        learner: st.learner.clone(),
+        scope,
+        actor,
+    };
+
+    match mcp::handle_rpc(&ctx, payload).await {
+        Some(resp) => Ok(Json(resp).into_response()),
+        None => Ok(StatusCode::ACCEPTED.into_response()),
+    }
+}
+
 // ---- startup ----
 
 pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
@@ -2241,5 +2379,132 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(del["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_and_scoped_tokens_work() {
+        let app = router(test_state());
+        let cookie = login(&app).await;
+
+        // Unauthenticated MCP must fail with 401.
+        let (status, _, _) = send(
+            &app,
+            req("POST", "/api/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Mint a read-only API token.
+        let (status, _, created) = send(
+            &app,
+            req("POST", "/api/tokens")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "antigravity-read", "scope": "read", "ttl_days": 30 })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let raw_tok = created["token"].as_str().unwrap().to_string();
+        assert!(raw_tok.starts_with("tp_"));
+        let tok_id = created["record"]["id"].as_i64().unwrap();
+
+        // Listing tokens must never expose the raw token or hash.
+        let (status, _, list) = send(
+            &app,
+            req("GET", "/api/tokens")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let item = &list.as_array().unwrap()[0];
+        assert!(item.get("token").is_none());
+        assert!(item.get("token_hash").is_none());
+
+        // Remote Host header allowed on /api/mcp with valid Bearer tp_ token (no Origin).
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let mcp_req = |body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/mcp")
+                .header(header::HOST, "panel.remote.example")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(peer))
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let (status, _, init) = send(
+            &app,
+            mcp_req(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(init["result"]["serverInfo"]["name"], "tinypanel");
+
+        // Notification -> 202 Accepted.
+        let (status, _, _) = send(
+            &app,
+            mcp_req(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        // Read token can search KB.
+        let (status, _, kb) = send(
+            &app,
+            mcp_req(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "tiny_search_kb", "arguments": { "query": "umami", "lang": "vi" } }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(kb["result"]["isError"], false);
+
+        // Read token must be blocked from deploying.
+        let (status, _, denied) = send(
+            &app,
+            mcp_req(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "tiny_quick_deploy", "arguments": { "template": "n8n" } }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(denied["result"]["isError"], true);
+
+        // Revoking token immediately locks out /api/mcp.
+        let (status, _, _) = send(
+            &app,
+            req("DELETE", &format!("/api/tokens/{tok_id}"))
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, _) = send(
+            &app,
+            mcp_req(json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

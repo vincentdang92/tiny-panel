@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import {
   CheckCircle2,
+  Cloud,
   Copy,
   ExternalLink,
   Globe,
@@ -20,6 +21,7 @@ import {
   type DomainsResponse,
   type PanelDomainResponse,
 } from "../api";
+import { BRAND } from "../config";
 import { useT } from "../i18n";
 import { useUi } from "./UiKit";
 
@@ -282,6 +284,25 @@ export function Domains({ containers, onModeChanged }: Props) {
               {t.panelDomainEnableAuto}
             </button>
           )}
+        </div>
+
+        <div class="rounded-xl border border-sky-500/25 bg-sky-500/5 p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div class="space-y-0.5 max-w-md">
+            <div class="text-xs font-medium text-sky-200 flex items-center gap-1.5">
+              <Cloud size={14} class="text-sky-400 shrink-0" />
+              {t.cloudWaitlistTitle}
+            </div>
+            <p class="text-[11px] text-zinc-400 leading-relaxed">{t.cloudWaitlistDesc}</p>
+          </div>
+          <a
+            href={BRAND.cloudWaitlistUrl}
+            target="_blank"
+            rel="noreferrer"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/35 bg-sky-500/15 hover:bg-sky-500/25 text-xs font-medium text-sky-200 shrink-0"
+          >
+            {t.cloudWaitlistBtn}
+            <ExternalLink size={12} />
+          </a>
         </div>
       </div>
     );

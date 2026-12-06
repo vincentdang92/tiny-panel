@@ -11,12 +11,14 @@
 #   --uninstall        remove service + binary (keeps data)
 #   --purge            with --uninstall: also delete /var/lib/tinypanel
 #
-# Env overrides: TINY_REPO, TINY_VERSION, TINY_BASE_URL (mirror / testing).
+# Env overrides: TINY_REPO, TINY_VERSION, TINY_BASE_URL, TINY_MIRROR_URL, TINY_INSTALL_URL.
 set -eu
 
 REPO="${TINY_REPO:-vincentdang92/tiny-panel}"
 VERSION="${TINY_VERSION:-latest}"
 BASE_URL="${TINY_BASE_URL:-}"
+MIRROR_URL="${TINY_MIRROR_URL:-}"
+INSTALL_URL="${TINY_INSTALL_URL:-https://github.com/${REPO}/releases/latest/download/install.sh}"
 BIN_DIR="/usr/local/bin"
 DATA_DIR="/var/lib/tinypanel"
 SERVICE="tiny-agent"
@@ -235,12 +237,28 @@ setup_caddy() {
     fi
 }
 
+download_release_file() { # download_release_file <filename> <dest>
+    name="$1"
+    dest="$2"
+    if fetch "${BASE_URL}/${name}" "$dest" 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$MIRROR_URL" ]; then
+        mirror_base="${MIRROR_URL%/}/${VERSION}"
+        warn "Đang thử tải ${name} từ mirror dự phòng..."
+        if fetch "${mirror_base}/${name}" "$dest" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 install_binary() {
     TMP="$(mktemp -d)"
     trap 'rm -rf "$TMP"' EXIT INT TERM
     info "Tải ${ASSET} (${VERSION})..."
-    fetch "${BASE_URL}/${ASSET}" "${TMP}/${ASSET}" || die "Không tải được ${BASE_URL}/${ASSET}"
-    fetch "${BASE_URL}/SHA256SUMS" "${TMP}/SHA256SUMS" || die "Không tải được SHA256SUMS"
+    download_release_file "${ASSET}" "${TMP}/${ASSET}" || die "Không tải được ${BASE_URL}/${ASSET}"
+    download_release_file "SHA256SUMS" "${TMP}/SHA256SUMS" || die "Không tải được SHA256SUMS"
 
     expected="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f { print $1 }' "${TMP}/SHA256SUMS")"
     [ -n "$expected" ] || die "SHA256SUMS không có ${ASSET}"
@@ -361,9 +379,9 @@ print_summary() {
         echo
     fi
     echo "  Gỡ cài đặt:"
-    echo "    curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | sudo sh -s -- --uninstall"
+    echo "    curl -fsSL ${INSTALL_URL} | sudo sh -s -- --uninstall"
     echo
-    echo "  Ủng hộ dự án: https://github.com/${REPO}#ủng-hộ"
+    echo "  Ủng hộ dự án: https://github.com/${REPO}#sponsor"
 }
 
 uninstall() {

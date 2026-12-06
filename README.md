@@ -1,72 +1,158 @@
 # TinyPanel
 
-> Panel Docker siêu nhẹ cho VPS 1GB, dành cho cả người no-code / low-code. **Phiên bản v0.6.1 — Auto-HTTPS Không Cần SSH (`sslip.io`) & 1-Click Magic MCP URL bảo mật chặt chẽ.**
+**English** · [Tiếng Việt](README.vi.md)
 
-- 🪶 Một file binary tĩnh ~5MB, **RAM ~5MB** khi chạy (bản release)
-- ✨ **Zero-SSH Cho No-Code / Low-Code:** Ở chế độ Standalone (Caddy), tự động cấp domain HTTPS ngẫu nhiên `https://tp-<hex>.<ip>.sslip.io` qua `tiny panel-domain --auto` (hoặc tên miền riêng) và tạo **Magic MCP URL** (`tiny mcp-setup`) dán 1 dòng vào Antigravity / Cursor / Claude / n8n — không cần SSH key hay mua tên miền; siết HSTS, CSP, chặn spoofing `X-Real-Client-Ip`/`X-Forwarded-Proto`, rate-limit token brute-force, chặn CSRF `Origin`/`Sec-Fetch-Site: cross-site`, và tự động che `tp_...` trong mọi log
-- 🔌 **AI-Native MCP Server (`0 MB` RAM rỗi):** Cắm thẳng **Antigravity / Cursor / Claude Code / n8n** qua **Magic MCP URL** (`POST /api/mcp/<token>` chuẩn Streamable HTTP `2025-03-26`), HTTP Bearer (`POST /api/mcp`), hoặc SSH STDIO (`tiny mcp`) với **Scoped API Token (`tp_...`)** để AI Agent cài app, chẩn đoán lỗi, hay build & deploy mã nguồn (`tiny_deploy_source`) trực tiếp từ IDE thành web HTTPS (tự qua Security Shield & chụp bản Rollback)
-- 🧠 **Cẩm nang Nội bộ & Trí Nhớ Tự Học (`0 MB` RAM rảnh, `< 1 ms`):** Tích hợp sẵn hướng dẫn **18 ứng dụng**, **40+ bộ nhận diện lỗi Docker/SSL/DB**, **Bác sĩ Offline không cần API Key**, Micro-RAG tiết kiệm token, và **tự học qua SQLite** từ các ca sửa lỗi thành công trên VPS (tự che bí mật trước khi lưu)
-- 🛡️ **Khiên Bảo Mật Container (0 MB RAM):** Toàn bộ 18 template siết `no-new-privileges`, `pids_limit`, `cap_drop: NET_RAW`, mạng DB `internal: true`; chặn Compose nguy hiểm (`privileged`, `docker.sock`, `/etc`…); Caddy tự thêm Security Headers & **Khoá mật khẩu ngoài cửa (Basic Auth)**; UFW chặn SSRF Cloud Metadata
-- 📦 **Sao lưu & Khôi phục 1-Click:** Đóng gói cấu hình + volume thành file `.tar.gz` stream trực tiếp (tải về máy / upload khôi phục) mà không tốn RAM rảnh
-- 🎛️ **Quản lý Stack không cần YAML:** Xem/chỉnh `.env` ẩn-hiện mật khẩu, đổi giới hạn RAM, **Cập nhật & Hoàn tác (Rollback)** 1-click
-- 🎨 **Giao diện Bento + Sidebar gọn gàng:** Biểu đồ hiệu năng đường cong mượt realtime, thông số VPS, thanh đo sức chứa RAM trước khi cài và tiến trình Deploy 3 bước trực quan
-- 🛍️ **Kho ứng dụng 1-Click (18+ app):** WordPress, Ghost, PHP + File Manager, n8n, Node-RED, NocoDB, Uptime Kuma, Vaultwarden, Umami, Stirling-PDF, FileBrowser, Memos, Gitea, Postgres/MariaDB/Mongo/Redis — tự sinh mật khẩu, giới hạn RAM, gắn Domain + SSL ngay lúc cài
-- 💬 **Trợ lý Chat (Approve-to-Run):** Gõ tiếng Việt hoặc tiếng Anh để cài web, khởi động lại container, dọn ổ đĩa, chẩn đoán lỗi — bạn bấm **Thực hiện** mới chạy, an toàn tuyệt đối
-- 🌐 **Song ngữ Việt / Anh** & giao diện tối ưu cho người không chuyên (no-code / low-code)
-- 🩺 **"Tại sao app chết?"** — AI chẩn đoán bằng tiếng Việt/Anh (Gemini/OpenAI/Anthropic/Ollama), tự che mật khẩu/token
-- 📣 **Telegram & Webhook** báo ngay khi container chết/OOM/restart liên tục, kèm nguyên nhân từ AI
-- 🧹 **Dọn ổ đĩa 1 click** (xem trước dung lượng, không bao giờ tự xoá volume)
-- 🔒 **Domain + SSL tự động** qua Caddy Admin API, kiểm tra DNS trước khi gắn
-- 🤝 **2 chế độ:** Standalone (tự cài Swap, Docker, Tường lửa, Caddy) hoặc Sidecar (chạy kèm aaPanel/Coolify/Dokploy)
+[![License](https://img.shields.io/badge/license-Apache--2.0-emerald.svg)](LICENSE)
+[![Idle RAM](https://img.shields.io/badge/idle%20RAM-~5%20MB-0ea5e9.svg)](#why-tinypanel)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%2B%20STDIO-8b5cf6.svg)](#60-second-zero-ssh-mcp-setup)
+[![Platforms](https://img.shields.io/badge/musl%20static-x86__64%20%7C%20aarch64-zinc.svg)](#install)
 
-## Cài đặt
+> **The ~5 MB Rust alternative to Coolify & Dokploy for $4 (1 GB RAM) VPS.**
+> Deploy apps or raw source code straight from **Cursor, Claude Code, Antigravity, Windsurf, or n8n** to automatic HTTPS via a **1-line Zero-SSH Magic MCP URL** — with a built-in container security shield, instant rollback, and `< 1 ms` offline troubleshooting.
 
-Ubuntu / Debian / Alpine… (x86_64 hoặc aarch64), cần root:
+<!-- Drop a 25-second GIF showing: copy Magic MCP URL -> paste into Cursor/Antigravity -> deploy live HTTPS web app at docs/media/demo.gif -->
+
+---
+
+## Why TinyPanel?
+
+Most modern self-hosted PaaS panels eat **2 GB+ RAM** just to boot Traefik, queues, and heavy runtimes — and force beginners through SSH keys, DNS panels, and Traefik labels. TinyPanel ships as a single **~5 MB static Rust binary** (`~5 MB` RSS idle) with a built-in Preact Bento UI, Docker Compose security guard, Caddy auto-SSL, and native MCP server.
+
+```mermaid
+flowchart LR
+  IDE["Cursor / Claude Code / Antigravity / n8n"] -- "1-line HTTPS POST /api/mcp/<token>\n(or SSH STDIO)" --> CADDY["Caddy Auto-HTTPS\n(tp-hex.ip.sslip.io or custom domain)"]
+  CADDY -- "X-Real-Client-Ip +\nHSTS / CSP / No-Sniff" --> AGENT["tiny-agent (~5 MB RAM)\nAxum + SQLite + Embedded UI + KB"]
+  AGENT -- "Docker Socket\n(Security Shield + Rollback)" --> APPS["Hardened Containers\n(WordPress, n8n, Node, Python...)"]
+```
+
+| Capability | **TinyPanel (`v0.6.2`)** | Coolify | Dokploy | Portainer |
+|---|---|---|---|---|
+| **Idle Memory Footprint** | **~5 MB RAM** | 2 GB+ recommended | 2 GB+ recommended | ~150–300 MB |
+| **Native AI Agent MCP Server** | **Built-in (`0 MB` extra)** | External / third-party | External / third-party | No |
+| **Zero-SSH Auto-HTTPS (`sslip.io`)** | **1-click (`tp-<hex>.<ip>.sslip.io`)** | Requires domain/DNS setup | Requires Traefik setup | Manual proxy |
+| **Runs Alongside Existing Panels** | **Sidecar mode (no port 80/443 conflict)** | Needs clean VPS | Needs clean VPS | Host Docker only |
+| **Container Security Shield** | **Built-in Compose blocker & hardener** | Manual Compose | Manual Compose | Manual Compose |
+| **Secret Redaction & Volume Guard** | **Automatic (`tp_`, JWT, keys, DB URLs)** | Partial | Partial | No |
+
+---
+
+## 60-Second Zero-SSH MCP Setup
+
+Run on Ubuntu, Debian, or Alpine (`x86_64` or `aarch64`, root required):
 
 ```sh
 curl -fsSL https://github.com/vincentdang92/tiny-panel/releases/latest/download/install.sh | sudo sh
 ```
 
-Installer sẽ: tải binary đúng kiến trúc → **kiểm tra SHA-256** → cài vào `/usr/local/bin/tiny` → tạo service systemd `tiny-agent` (giới hạn 64MB RAM) → in mật khẩu admin lần đầu.
+*(Running alongside Coolify, aaPanel, Dokploy, or Nginx? Add `--sidecar` — TinyPanel detects existing proxies automatically and never touches ports `80`/`443`.)*
 
-| Tuỳ chọn | Lệnh |
+On a clean VPS (**Standalone mode**), the installer sets up 1 GB Swap (when RAM < 2 GB), Docker with `10 MB x 3` log rotation, UFW firewall (with Cloud Metadata SSRF protection), Caddy HTTPS, and automatically generates a non-guessable HTTPS panel domain (`https://tp-<hex>.<ip>.sslip.io`).
+
+Next, generate your **1-Line Magic MCP URL**:
+
+```sh
+sudo tiny mcp-setup
+```
+
+Paste the printed JSON directly into **Antigravity**, **Cursor**, **Claude Code**, **Windsurf**, or **n8n** (`mcp_config.json`) — no SSH keys, no tunnels, no domain registrar needed:
+
+```json
+{
+  "mcpServers": {
+    "tinypanel-vps": {
+      "url": "https://tp-a1b2c3d4.203-0-113-10.sslip.io/api/mcp/tp_your_secret_token"
+    }
+  }
+}
+```
+
+Ask your AI coding agent: *"Check VPS health and deploy this project as a live HTTPS site with persistent storage"* — `tiny_deploy_source` uploads, builds, runs the Security Shield, snapshots a rollback point, and serves HTTPS automatically.
+
+> Prefer zero open HTTP endpoints? Use **SSH STDIO mode** (`"command": "ssh", "args": ["root@<VPS_IP>", "tiny", "mcp"]`) or disable the panel domain anytime with `sudo tiny panel-domain --off`.
+
+---
+
+## Key Features
+
+- **1-Click App Store (18+ Hardened Templates):** WordPress, Ghost, PHP + File Manager, n8n, Node-RED, NocoDB, Uptime Kuma, Vaultwarden, Umami, Stirling-PDF, FileBrowser, Memos, Gitea, PostgreSQL, MariaDB, MongoDB, Redis — auto-generated passwords, small-VPS memory caps, persistent volumes, and optional instant HTTPS domain.
+- **Container Security Shield:** Rejects dangerous Compose directives (`privileged: true`, `docker.sock` mounts, host `/etc` binds, unsafe capabilities), enforces `no-new-privileges`, `pids_limit`, `cap_drop: NET_RAW`, internal DB networks, and optional Caddy Basic Auth password lock.
+- **Anti-Stateless Volume Guard:** Inspects container mounts before updates and warns if user data lacks persistent volumes.
+- **Embedded Knowledge Base & Self-Learning Memory (`< 1 ms`, `0 MB` idle):** 18 app playbooks + 40+ Docker/SSL/OOM/DB crash signatures work **100% offline without an LLM API key**, plus SQLite incident memory that learns verified fixes across restarts.
+- **AI Doctor ("Why did my app crash?"):** Optional BYOK (Google Gemini, OpenAI, Anthropic, or local Ollama) with automatic secret redaction and Telegram / Webhook instant crash alerts.
+- **1-Click Streaming Backups & Visual Stack Editor:** Streams configs + volumes into `.tar.gz` archives without buffering in RAM; inspect `.env` secrets, tune memory limits, update images, or roll back in 1 click.
+- **Bilingual UI (English & Vietnamese):** Embedded into the binary via `rust-embed` with smooth real-time area charts.
+
+---
+
+## Defense-in-Depth Security
+
+TinyPanel is built with strict invariants audited continuously in Rust (`cargo clippy -- -D warnings`):
+
+1. **Zero Shell Injection:** Never invokes `sh -c` in the agent; all container, proxy, and build operations use Bollard APIs, Caddy JSON Admin API, or explicit `Command::new` argv arrays.
+2. **Hardened Caddy & Anti-Spoofing Proxy:** Panel routes enforce `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, strict CSP, and strip `Server`/`X-Powered-By`. Client IPs (`X-Real-Client-Ip`) and `X-Forwarded-Proto` are trusted **only** over loopback from Caddy.
+3. **Protected MCP Transport:** Supports MCP `2025-03-26` Streamable HTTP with `Origin` / `Sec-Fetch-Site: cross-site` CSRF rejection, proxied plain-HTTP rejection, per-IP brute-force rate limiting, scoped SHA-256 hashed tokens (`read`, `deploy`, `admin`), and `Cache-Control: no-store`.
+4. **Automatic Secret Redaction:** `tiny_core::redact` scrubs `tp_` tokens, JWTs, API keys, private keys, and DB credentials before logs reach LLMs, Telegram alerts, MCP callers, or SQLite memory.
+5. **Tamper-Evident Audit Log & Argon2id Sessions:** SQLite hash-chained audit triggers + OWASP low-memory Argon2id (`7 MiB`, `t=5`) + `HttpOnly; SameSite=Strict` cookies.
+
+See [SECURITY.md](SECURITY.md) for responsible disclosure and verification commands.
+
+---
+
+## Install Options & CLI Reference
+
+| Action | Command |
 |---|---|
-| Cài kèm Docker (VPS trắng) | `curl -fsSL …/install.sh \| sudo sh -s -- --with-docker` |
-| Cài phiên bản cụ thể | `… \| sudo sh -s -- --version v0.1.0-alpha.1` |
-| Nâng cấp | chạy lại lệnh cài (giữ nguyên dữ liệu) |
-| Gỡ cài (giữ dữ liệu) | `… \| sudo sh -s -- --uninstall` |
-| Gỡ sạch | `… \| sudo sh -s -- --uninstall --purge` |
+| Standard install (auto-detects Standalone / Sidecar) | `curl -fsSL https://github.com/vincentdang92/tiny-panel/releases/latest/download/install.sh \| sudo sh` |
+| Force Sidecar + install Docker only | `curl -fsSL …/install.sh \| sudo sh -s -- --sidecar --with-docker` |
+| Upgrade (preserves SQLite data & containers) | Re-run the install command |
+| Generate 1-line Magic MCP URL (no SSH) | `sudo tiny mcp-setup [--scope read\|deploy\|admin] [--days 90]` |
+| Manage panel HTTPS domain (`sslip.io` or custom) | `sudo tiny panel-domain [--auto \| --domain panel.example.com \| --off \| --show]` |
+| Live host & container summary | `sudo tiny status` |
+| AI crash diagnosis / Disk prune (never touches volumes) | `sudo tiny doctor <container>` · `sudo tiny clean` |
+| Uninstall (keep data / purge all) | `curl -fsSL …/install.sh \| sudo sh -s -- --uninstall [--purge]` |
 
-## Sử dụng
-
-```sh
-sudo tiny status                  # CPU/RAM/ổ đĩa + danh sách container
-sudo tiny logs <container> -f     # log realtime
-sudo tiny panel-domain --auto     # bật HTTPS tự động (sslip.io) cho Web UI
-sudo tiny mcp-setup               # tạo Magic MCP URL dán 1 dòng (không cần SSH)
-sudo tiny reset-password          # quên mật khẩu admin
-```
-
-Ở chế độ **Standalone**, bộ cài tự bật HTTPS qua `https://tp-<hex>.<ip>.sslip.io` để mở thẳng trên trình duyệt. Với chế độ **Sidecar** (hoặc khi tắt domain panel), panel chỉ lắng nghe `127.0.0.1:7878` qua SSH tunnel:
+<details>
+<summary>SSH Tunnel fallback (when Sidecar or panel-domain is off)</summary>
 
 ```sh
-ssh -L 7878:127.0.0.1:7878 root@<IP-VPS>
-# rồi mở http://localhost:7878/api/health
+ssh -N -o ServerAliveInterval=60 -o ServerAliveCountMax=3 -L 7878:127.0.0.1:7878 root@<VPS_IP>
+# Open http://localhost:7878
 ```
 
-Xem [phạm vi v0.1](docs/v0.1-scope.md) · [kiến trúc](docs/ARCHITECTURE.md) · [định hướng](docs/PRODUCT.md).
+</details>
 
-## Phát triển
+---
+
+## TinyPanel Cloud (Early Access) & Open-Core Commitment
+
+**Single-node `tiny-agent` is 100% free and open-source under [Apache-2.0](LICENSE) — forever.**
+
+Building for multiple servers, clients, or teams behind strict firewalls?
+
+> **TinyPanel Cloud ($5/mo · Coming Soon):**
+> - Zero-port **Outbound Cloud Tunnel** (use mobile UI + Magic MCP URL even in Sidecar mode or behind NAT without opening ports 80/443)
+> - Unified **Multi-VPS Dashboard**
+> - Scheduled encrypted **Cloud Backups to Cloudflare R2 / S3**
+> - Managed **AI Credits** for 24/7 crash diagnosis (no separate API keys required)
+>
+> 👉 **[Join the TinyPanel Cloud Early Access Waitlist](https://forms.gle/tinypanel-cloud-waitlist)**
+
+---
+
+## Development & Release Verification
 
 ```sh
-cargo test --workspace
-cargo run -p tiny-agent -- --data-dir ./data serve   # http://127.0.0.1:7878
+# Build UI + verify Rust formatting, lints, and 100+ unit/integration tests
+cd ui && npm ci && npm run build
+cd .. && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-Phát hành: tăng `version` trong `Cargo.toml`, commit, rồi `git tag vX.Y.Z && git push --tags` — GitHub Actions build bản tĩnh (musl) cho x86_64 + aarch64 và tạo Release.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [Architecture Overview](docs/ARCHITECTURE.md).
 
-## Ủng hộ
-Nếu TinyPanel giúp ích cho bạn: GitHub Sponsors · Ko-fi · QR MoMo/ngân hàng *(sẽ cập nhật link)*.
+## Sponsor
 
-## Giấy phép
+If TinyPanel saves RAM or rescues a late-night outage on your VPS: **GitHub Sponsors · Ko-fi** *(links coming soon)* — starring the repo helps tiny servers go further!
+
+## License
+
 [Apache-2.0](LICENSE)

@@ -501,6 +501,10 @@ export const dict = {
     mcpConfirmRevokeDesc: "Mọi AI Agent đang dùng token này sẽ mất quyền truy cập ngay lập tức.",
     mcpTokenRevokedOk: "Đã thu hồi token.",
     mcpLastUsed: "Dùng lần cuối:",
+    cloudWaitlistFooter: "TinyCloud ($5/tháng · Multi-VPS & Cloud Tunnel)",
+    cloudWaitlistTitle: "TinyPanel Cloud (Sắp ra mắt · $5/tháng)",
+    cloudWaitlistDesc: "Tunnel chiều đi không cần mở port 80/443 (dành cho Sidecar/NAT), quản lý nhiều VPS tập trung & Auto-Backup S3/R2 định kỳ.",
+    cloudWaitlistBtn: "Đăng ký Waitlist",
   },
   en: {
     appTagline: "lightweight panel for small VPS",
@@ -965,6 +969,10 @@ export const dict = {
     mcpConfirmRevokeDesc: "Any AI Agent using this token will lose access immediately.",
     mcpTokenRevokedOk: "Token revoked.",
     mcpLastUsed: "Last used:",
+    cloudWaitlistFooter: "TinyCloud ($5/mo · Multi-VPS & Cloud Tunnel)",
+    cloudWaitlistTitle: "TinyPanel Cloud (Coming soon · $5/mo)",
+    cloudWaitlistDesc: "Zero-port outbound Cloud Tunnel (ideal for Sidecar/NAT), Multi-VPS dashboard & scheduled S3/R2 encrypted backups.",
+    cloudWaitlistBtn: "Join Waitlist",
   },
 } as const;
 

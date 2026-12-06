@@ -6,3 +6,5 @@
 *.db
 *.db-journal
 .env
+/CLAUDE.md
+/docs/archive/

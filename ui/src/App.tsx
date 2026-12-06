@@ -5,6 +5,7 @@ import {
   Bell,
   BookOpen,
   Box,
+  Cloud,
   FileClock,
   Globe,
   Heart,
@@ -35,6 +36,7 @@ import {
   type Snapshot,
 } from "./api";
 import { formatBytes, formatDuration, percent } from "./format";
+import { BRAND } from "./config";
 import { I18nContext, useI18nState } from "./i18n";
 import { Login } from "./components/Login";
 import { Dashboard } from "./components/Dashboard";
@@ -569,9 +571,17 @@ export function App() {
               <footer class="border-t border-zinc-900/90 py-3 px-4 sm:px-6 text-xs text-zinc-500">
                 <div class="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
                   <span>TinyPanel (Apache-2.0) — {t.appTagline}</span>
-                  <div class="flex items-center gap-4">
+                  <div class="flex flex-wrap items-center gap-4">
                     <a
-                      href="https://github.com/vincentdang92/tiny-panel/issues"
+                      href={BRAND.cloudWaitlistUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      class="inline-flex items-center gap-1 text-sky-400/90 hover:text-sky-300"
+                    >
+                      <Cloud size={12} /> {t.cloudWaitlistFooter}
+                    </a>
+                    <a
+                      href={BRAND.issuesUrl}
                       target="_blank"
                       rel="noreferrer"
                       class="hover:text-zinc-300"
@@ -579,7 +589,7 @@ export function App() {
                       {t.reportIssue}
                     </a>
                     <a
-                      href="https://github.com/vincentdang92/tiny-panel#%E1%BB%A7ng-h%E1%BB%99"
+                      href={BRAND.sponsorUrl}
                       target="_blank"
                       rel="noreferrer"
                       class="inline-flex items-center gap-1 text-emerald-400/90 hover:text-emerald-300"

@@ -1,0 +1,14 @@
+name = "tinypanel-get"
+main = "worker.js"
+compatibility_date = "2025-10-01"
+
+[vars]
+# Update these variables after transferring the repo to your GitHub Org or setting up an R2 mirror.
+UPSTREAM_REPO = "vincentdang92/tiny-panel"
+MIRROR_BASE_URL = ""
+WAITLIST_URL = "https://forms.gle/tinypanel-cloud-waitlist"
+
+# Uncomment after buying your custom domain on Cloudflare:
+# routes = [
+#   { pattern = "get.tinypanel.dev/*", zone_name = "tinypanel.dev" }
+# ]

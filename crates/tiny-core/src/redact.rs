@@ -248,8 +248,7 @@ mod tests {
 
     #[test]
     fn tp_tokens_redacted_preserving_sslip_host() {
-        let raw =
-            "https://tp-a1b2c3d4.1-1-1-1.sslip.io/api/mcp/tp_AbCdEf0123456789GhIjKlMn";
+        let raw = "https://tp-a1b2c3d4.1-1-1-1.sslip.io/api/mcp/tp_AbCdEf0123456789GhIjKlMn";
         assert_eq!(
             redact_text(raw),
             "https://tp-a1b2c3d4.1-1-1-1.sslip.io/api/mcp/[REDACTED]"

@@ -3,7 +3,8 @@
 set -u
 command -v curl >/dev/null || { apt-get update -qq >/dev/null && apt-get install -y -qq curl ca-certificates >/dev/null; }
 uname -m
-curl -fsSL https://github.com/vincentdang92/tiny-panel/releases/latest/download/install.sh | sh
+INSTALL_URL="${TINY_INSTALL_URL:-https://github.com/${TINY_REPO:-vincentdang92/tiny-panel}/releases/latest/download/install.sh}"
+curl -fsSL "${INSTALL_URL}" | sh
 echo "exit=$?"
 tiny version
 if [ -d /run/systemd/system ]; then

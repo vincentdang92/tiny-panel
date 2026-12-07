@@ -4,12 +4,16 @@ Use this quick checklist before announcing TinyPanel on Reddit (`r/selfhosted`, 
 
 ---
 
-## 1. GitHub Repository "About" Settings (Copy-Paste)
+## 1. GitHub Repository "About" & Social Preview Settings (Copy-Paste)
 
 - **Description:**
   `The 5MB Rust Docker control panel & MCP server for $4 (1GB RAM) VPS. Deploy from Cursor/Claude/Antigravity to HTTPS via a 1-line Zero-SSH Magic URL.`
 - **Topics (add up to 10):**
   `mcp`, `mcp-server`, `docker`, `self-hosted`, `rust`, `paas`, `coolify-alternative`, `vps`, `claude-code`, `devops`
+- **Social Preview Banner:**
+  Upload `docs/media/social-preview.png` (`1280×640`) at **GitHub Repo → Settings → General → Social preview → Edit**.
+- **Launch Copywriting Kit:**
+  Ready-to-paste drafts for Show HN, `r/selfhosted`, `r/cursor`/`r/ClaudeAI`/`r/n8n`, Vietnamese groups, and an Engineering FAQ live in `deploy/LAUNCH_POSTS.md`.
 
 ---
 

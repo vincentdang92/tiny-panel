@@ -135,6 +135,8 @@ fn rules() -> &'static [Rule] {
             (r"\bgh[pousr]_[A-Za-z0-9]{36,}", REDACTED),
             // TinyPanel API / MCP tokens (`tp_<alnum>`), leaving `tp-<hex>` sslip hostnames intact.
             (r"\btp_[A-Za-z0-9]{20,}\b", REDACTED),
+            // TinyPanel one-time onboarding setup tokens (`tps_<alnum>`).
+            (r"\btps_[A-Za-z0-9]{20,}\b", REDACTED),
             // GitHub PATs
             (r"\bgithub_pat_[A-Za-z0-9_]{22,}", REDACTED),
             // Slack tokens
@@ -256,6 +258,10 @@ mod tests {
         assert_eq!(
             redact_text("bearer tp_0123456789abcdef0123456789 ok"),
             "bearer [REDACTED] ok"
+        );
+        assert_eq!(
+            redact_text("https://tp-a1b2c3d4.1-1-1-1.sslip.io/k9x4m2p7q8w3?setup=tps_AbCdEf0123456789GhIjKlMn"),
+            "https://tp-a1b2c3d4.1-1-1-1.sslip.io/k9x4m2p7q8w3?setup=[REDACTED]"
         );
     }
 }

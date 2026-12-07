@@ -322,6 +322,7 @@ start_service() {
             PANEL_DOMAIN="$("${BIN_DIR}/tiny" --data-dir "${DATA_DIR}" --mode "${MODE}" panel-domain --auto --quiet 2>/dev/null || true)"
             [ -n "$PANEL_DOMAIN" ] && ok "Đã bật Auto-HTTPS cho Web UI: https://${PANEL_DOMAIN}"
         fi
+        "${BIN_DIR}/tiny" --data-dir "${DATA_DIR}" entrance --quiet >/dev/null 2>&1 || true
     fi
     write_unit
     systemctl daemon-reload
@@ -361,21 +362,34 @@ print_summary() {
     echo "    sudo tiny doctor <container>     # chẩn đoán lỗi bằng AI"
     echo "    sudo tiny clean                  # dọn ổ đĩa Docker"
     echo
-    PANEL_URL=""
+    PD=""
     if [ -x "${BIN_DIR}/tiny" ]; then
         PD="$("${BIN_DIR}/tiny" --data-dir "${DATA_DIR}" panel-domain --show --quiet 2>/dev/null || true)"
-        [ -n "$PD" ] && PANEL_URL="https://${PD}"
     fi
-    if [ -n "$PANEL_URL" ]; then
-        echo "  Mở Web UI trực tiếp trên trình duyệt (HTTPS tự động, không cần SSH):"
-        echo "    ${PANEL_URL}"
+    if [ -n "$PD" ] && [ -f "$PW_FILE" ]; then
+        ONBOARD_URL="$("${BIN_DIR}/tiny" --data-dir "${DATA_DIR}" onboarding-link --minutes 15 --quiet 2>/dev/null || true)"
+        if [ -n "$ONBOARD_URL" ]; then
+            echo "  Link kích hoạt 1 lần (hết hạn sau 15 phút — mở thẳng trên trình duyệt / điện thoại):"
+            echo "    ${ONBOARD_URL}"
+            echo "    (Hết 15 phút chưa kích hoạt sẽ tự khoá 404; cấp lại bằng: sudo tiny onboarding-link)"
+            echo
+        fi
+        echo "  Kết nối AI Agent (Antigravity / Cursor / Claude / n8n) không cần SSH:"
+        echo "    sudo tiny mcp-setup"
+        echo
+    elif [ -n "$PD" ]; then
+        ENTRANCE_URL="$("${BIN_DIR}/tiny" --data-dir "${DATA_DIR}" entrance --quiet 2>/dev/null || true)"
+        echo "  Mở Web UI qua cổng bí mật (Stealth 404 Gate):"
+        echo "    ${ENTRANCE_URL:-https://${PD}}"
+        echo "    (Đổi cổng bí mật bất kỳ lúc nào: sudo tiny entrance --rotate)"
         echo
         echo "  Kết nối AI Agent (Antigravity / Cursor / Claude / n8n) không cần SSH:"
         echo "    sudo tiny mcp-setup"
         echo
     else
-        echo "  Mở Web UI từ máy bạn qua SSH tunnel:"
-        echo "    ssh -L 7878:${BIND} root@<IP-VPS>   →  http://localhost:7878"
+        echo "  Mở Web UI từ máy bạn qua SSH tunnel (giữ kết nối ổn định):"
+        echo "    ssh -N -o ServerAliveInterval=60 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 7878:${BIND} root@<IP-VPS>"
+        echo "    → Sau đó mở http://localhost:7878 (in nhanh lệnh: sudo tiny tunnel-cmd)"
         echo
     fi
     echo "  Gỡ cài đặt:"

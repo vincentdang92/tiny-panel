@@ -13,14 +13,34 @@ use axum::http::{header, HeaderMap};
 use sha2::{Digest, Sha256};
 
 pub const SESSION_COOKIE: &str = "tiny_session";
+pub const GATE_COOKIE: &str = "tiny_gate";
+pub const SETUP_COOKIE: &str = "tiny_setup";
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+pub const GATE_TTL_SECS: i64 = 30 * 24 * 3600;
+pub const ONBOARDING_DEFAULT_MINS: u32 = 15;
 pub const MIN_PASSWORD_LEN: usize = 10;
 pub const MAX_PASSWORD_LEN: usize = 128;
 pub const DEFAULT_ADMIN: &str = "admin";
 
 /// No look-alike characters (0/O, 1/l/I).
 const PASSWORD_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+/// Lowercase URL-safe path alphabet without look-alike characters (0/o, 1/l/i).
+const ENTRANCE_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
 const GENERATED_PASSWORD_LEN: usize = 18;
+const ENTRANCE_SLUG_LEN: usize = 12;
+
+fn random_from_alphabet(alphabet: &[u8], len: usize) -> Result<String> {
+    let limit = (256 / alphabet.len() * alphabet.len()) as u8;
+    let mut out = String::with_capacity(len);
+    while out.len() < len {
+        for b in random_bytes::<32>()? {
+            if b < limit && out.len() < len {
+                out.push(alphabet[b as usize % alphabet.len()] as char);
+            }
+        }
+    }
+    Ok(out)
+}
 
 pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut buf = [0u8; N];
@@ -156,6 +176,43 @@ pub fn is_valid_tp_token_shape(tok: &str) -> bool {
         && tok[3..].bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Generates a 12-character random lowercase entrance slug (`abcdefghjkmnpqrstuvwxyz23456789`).
+pub fn generate_entrance_slug() -> Result<String> {
+    random_from_alphabet(ENTRANCE_ALPHABET, ENTRANCE_SLUG_LEN)
+}
+
+/// Generates a one-time onboarding setup token (`tps_<32 alnum>`) and its SHA-256 hex digest.
+pub fn new_onboarding_token() -> Result<(String, String)> {
+    let body = random_from_alphabet(PASSWORD_ALPHABET, 32)?;
+    let raw = format!("tps_{body}");
+    let hash = sha256_hex(raw.as_bytes());
+    Ok((raw, hash))
+}
+
+/// Validates that an onboarding setup token matches `tps_<20..=120 alnum>`.
+pub fn is_valid_setup_token_shape(tok: &str) -> bool {
+    tok.starts_with("tps_")
+        && (24..=124).contains(&tok.len())
+        && tok[4..].bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn gate_cookie_value(slug: &str, secret: &str) -> String {
+    sha256_hex(format!("{slug}:{secret}").as_bytes())
+}
+
+/// Constant-time equality check for equal-length ASCII/byte strings.
+pub fn ct_eq_str(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
     let tok = raw
@@ -190,6 +247,28 @@ pub fn session_cookie(token: &str, secure: bool) -> String {
 pub fn clear_session_cookie(secure: bool) -> String {
     format!(
         "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+pub fn gate_cookie(val: &str, secure: bool) -> String {
+    format!(
+        "{GATE_COOKIE}={val}; Path=/; HttpOnly; SameSite=Strict; Max-Age={GATE_TTL_SECS}{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+pub fn setup_cookie(token: &str, max_age_secs: i64, secure: bool) -> String {
+    let max_age = max_age_secs.max(1);
+    format!(
+        "{SETUP_COOKIE}={token}; Path=/api/auth; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+pub fn clear_setup_cookie(secure: bool) -> String {
+    format!(
+        "{SETUP_COOKIE}=; Path=/api/auth; HttpOnly; SameSite=Strict; Max-Age=0{}",
         if secure { "; Secure" } else { "" }
     )
 }
@@ -349,5 +428,38 @@ mod tests {
         rl.record_failure_at(ip, t0);
         rl.record_failure_at(ip, t0 + Duration::from_secs(61));
         assert!(rl.check_at(ip, t0 + Duration::from_secs(61)).is_ok());
+    }
+
+    #[test]
+    fn stealth_entrance_and_onboarding_tokens() {
+        let slug = generate_entrance_slug().unwrap();
+        assert_eq!(slug.len(), 12);
+        assert!(slug.bytes().all(|b| ENTRANCE_ALPHABET.contains(&b)));
+        assert_ne!(slug, generate_entrance_slug().unwrap());
+
+        let (tok, hash) = new_onboarding_token().unwrap();
+        assert!(is_valid_setup_token_shape(&tok));
+        assert!(!is_valid_setup_token_shape("tps_short"));
+        assert!(!is_valid_setup_token_shape(
+            "tp_wrongprefix0123456789abcdef"
+        ));
+        assert_eq!(hash, sha256_hex(tok.as_bytes()));
+
+        let g1 = gate_cookie_value(&slug, "secret1");
+        let g2 = gate_cookie_value(&slug, "secret2");
+        assert!(ct_eq_str(&g1, &g1));
+        assert!(!ct_eq_str(&g1, &g2));
+        assert!(!ct_eq_str(&g1, "short"));
+
+        let gc = gate_cookie(&g1, true);
+        assert!(gc.contains("tiny_gate=") && gc.contains("Path=/") && gc.contains("; Secure"));
+        let sc = setup_cookie(&tok, 900, true);
+        assert!(
+            sc.contains("tiny_setup=")
+                && sc.contains("Path=/api/auth")
+                && sc.contains("Max-Age=900")
+                && sc.contains("; Secure")
+        );
+        assert!(clear_setup_cookie(false).contains("Max-Age=0"));
     }
 }

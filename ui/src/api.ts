@@ -367,6 +367,9 @@ export interface PanelDomainResponse {
   caddy_running: boolean;
   mode: string;
   public_ip: string | null;
+  entrance_slug: string | null;
+  entrance_url: string | null;
+  onboarding_pending: boolean;
 }
 
 export class ApiErr extends Error {

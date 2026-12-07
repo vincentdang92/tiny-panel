@@ -77,6 +77,7 @@ pub fn reset_password_in(
     let revoked = db.delete_all_sessions()?;
     db.audit("cli", "reset_password", Some(&username), None)?;
     remove_initial_password(data_dir);
+    let _ = caddy::mark_onboarding_done(&db);
     Ok((username, generated, revoked))
 }
 
@@ -481,6 +482,69 @@ pub async fn mcp_setup(data_dir: &Path, mode: &str, scope_str: &str, days: u32) 
     println!("  {magic_url}");
     println!("\nDán vào mcp_config.json (Antigravity / Cursor / Windsurf / Claude):");
     println!("{}", serde_json::to_string_pretty(&snippet)?);
+    Ok(())
+}
+
+pub fn entrance_cmd(data_dir: &Path, rotate: bool, quiet: bool) -> Result<()> {
+    let db = Db::open_in_dir(data_dir)?;
+    let (slug, _) = if rotate {
+        let res = caddy::rotate_entrance(&db)?;
+        db.audit_best_effort("cli", "entrance_rotated", Some(&res.0), None);
+        res
+    } else {
+        caddy::ensure_entrance(&db)?
+    };
+    let pd = caddy::get_panel_domain(&db)?;
+    let display = match pd {
+        Some(d) => format!("https://{d}/{slug}"),
+        None => format!("/{slug}"),
+    };
+    if quiet {
+        println!("{display}");
+    } else if rotate {
+        println!("✅ Đã xoay vòng cổng bí mật mới (link & cookie cũ đã bị huỷ):");
+        println!("  {display}");
+    } else {
+        println!("Cổng bí mật Web UI (trả 404 rỗng với các truy cập khác):");
+        println!("  {display}");
+    }
+    Ok(())
+}
+
+pub fn onboarding_link_cmd(data_dir: &Path, minutes: u32, quiet: bool) -> Result<()> {
+    let db = Db::open_in_dir(data_dir)?;
+    let pd = caddy::get_panel_domain(&db)?.ok_or_else(|| {
+        anyhow!(
+            "Chưa có HTTPS panel domain. Chạy `sudo tiny panel-domain --auto` trước (cần Caddy đang chạy)."
+        )
+    })?;
+    let (slug, tok, _exp) = caddy::create_onboarding_token(&db, minutes)?;
+    db.audit_best_effort("cli", "onboarding_link_created", Some(&slug), None);
+    let url = format!("https://{pd}/{slug}?setup={tok}");
+    if quiet {
+        println!("{url}");
+    } else {
+        let mins = minutes.clamp(1, 1440);
+        println!("✅ Link kích hoạt 1 lần (hết hạn sau {mins} phút):");
+        println!("  {url}");
+        println!(
+            "\nMở link này trên trình duyệt hoặc điện thoại để đổi mật khẩu admin. Nếu quá {mins} phút chưa kích hoạt, Web UI ngoài Internet sẽ tự khoá 404 (chạy lại `sudo tiny onboarding-link` hoặc dùng `sudo tiny tunnel-cmd`)."
+        );
+    }
+    Ok(())
+}
+
+pub async fn tunnel_cmd() -> Result<()> {
+    let host = caddy::vps_public_ipv4()
+        .await
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "<IP-VPS>".to_string());
+    println!(
+        "Mở SSH Tunnel (chống đứt kết nối) trên máy tính của bạn rồi vào http://localhost:7878 :"
+    );
+    println!(
+        "  ssh -N -o ServerAliveInterval=60 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -L 7878:127.0.0.1:7878 root@{host}"
+    );
     Ok(())
 }
 

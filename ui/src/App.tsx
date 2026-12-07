@@ -70,6 +70,8 @@ export function App() {
   const { lang, t, setLang } = i18n;
 
   const [authed, setAuthed] = useState<boolean | null>(null);
+  const [onboarding, setOnboarding] = useState(false);
+  const [entranceUrl, setEntranceUrl] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("dashboard");
   const [selectedContainer, setSelectedContainer] = useState<string | null>(null);
   const [showPwModal, setShowPwModal] = useState(false);
@@ -110,8 +112,14 @@ export function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => setAuthed(false));
-    api<{ authenticated: boolean }>("/api/auth/status")
-      .then((s) => setAuthed(s.authenticated))
+    api<{ authenticated: boolean; onboarding?: boolean; entrance_url?: string | null }>(
+      "/api/auth/status"
+    )
+      .then((s) => {
+        setAuthed(s.authenticated);
+        setOnboarding(!!s.onboarding);
+        setEntranceUrl(s.entrance_url ?? null);
+      })
       .catch(() => setAuthed(false));
   }, []);
 
@@ -430,7 +438,17 @@ export function App() {
             {t.loading}
           </div>
         ) : !authed ? (
-          <Login onSuccess={() => setAuthed(true)} />
+          <Login
+            onboarding={onboarding}
+            entranceUrl={entranceUrl}
+            onSuccess={() => {
+              setOnboarding(false);
+              setAuthed(true);
+              if (typeof window !== "undefined" && window.location.search.includes("onboarding")) {
+                window.history.replaceState({}, "", "/");
+              }
+            }}
+          />
         ) : (
           <div class="min-h-screen flex tp-canvas text-zinc-100">
             {/* Desktop Sidebar */}

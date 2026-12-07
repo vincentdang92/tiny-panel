@@ -7,6 +7,7 @@ import {
   Globe,
   Lock,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   Unlock,
@@ -245,6 +246,29 @@ export function Domains({ containers, onModeChanged }: Props) {
     }
   }
 
+  async function rotateEntrance() {
+    const ok = await ui.confirm({
+      title: t.confirmRotateTitle,
+      description: t.confirmRotateDesc,
+      confirmLabel: t.rotateEntranceBtn,
+      danger: true,
+    });
+    if (!ok) return;
+    setPanelBusy(true);
+    try {
+      await api<{ ok: boolean; entrance_slug: string; entrance_url: string | null }>(
+        "/api/settings/entrance/rotate",
+        { method: "POST" }
+      );
+      ui.toast("ok", t.rotatedEntranceOk);
+      load();
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
   if (data && data.mode !== "standalone") {
     return (
       <div class="max-w-xl tp-card p-6 space-y-4">
@@ -369,20 +393,29 @@ export function Domains({ containers, onModeChanged }: Props) {
 
         {panelInfo?.panel_domain ? (
           <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs">
-            <a
-              href={`https://${panelInfo.panel_domain}`}
-              target="_blank"
-              rel="noreferrer"
-              class="font-mono text-emerald-200 underline hover:text-white inline-flex items-center gap-1.5 break-all"
-            >
-              https://{panelInfo.panel_domain}
-              <ExternalLink size={12} />
-            </a>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+              {panelInfo.entrance_slug && (
+                <span class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full border border-emerald-400/30 bg-emerald-500/20 text-emerald-200 font-medium shrink-0">
+                  <ShieldCheck size={11} />
+                  {t.stealthBadge}
+                </span>
+              )}
+              <a
+                href={panelInfo.entrance_url ?? `https://${panelInfo.panel_domain}`}
+                target="_blank"
+                rel="noreferrer"
+                class="font-mono text-emerald-200 underline hover:text-white inline-flex items-center gap-1.5 break-all"
+              >
+                {panelInfo.entrance_url ?? `https://${panelInfo.panel_domain}`}
+                <ExternalLink size={12} />
+              </a>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard?.writeText(`https://${panelInfo.panel_domain}`).then(
+                  const targetUrl = panelInfo.entrance_url ?? `https://${panelInfo.panel_domain}`;
+                  navigator.clipboard?.writeText(targetUrl).then(
                     () => ui.toast("info", "Copied"),
                     () => {}
                   );
@@ -390,6 +423,14 @@ export function Domains({ containers, onModeChanged }: Props) {
                 class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-200 cursor-pointer"
               >
                 <Copy size={12} /> Copy
+              </button>
+              <button
+                type="button"
+                disabled={panelBusy}
+                onClick={rotateEntrance}
+                class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-500/30 text-amber-200 hover:bg-amber-500/15 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw size={12} /> {t.rotateEntranceBtn}
               </button>
               <button
                 type="button"

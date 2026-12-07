@@ -95,6 +95,26 @@ pub enum Command {
         #[arg(long, default_value_t = 90)]
         days: u32,
     },
+    /// Xem hoặc xoay vòng đường dẫn bí mật vào Web UI (Stealth 404 Gate)
+    Entrance {
+        /// Đổi sang chuỗi bí mật mới ngay lập tức (huỷ link cũ)
+        #[arg(long)]
+        rotate: bool,
+        /// Chỉ in mỗi URL (hoặc slug) ra stdout
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// Tạo link kích hoạt 1 lần (hết hạn sau N phút) để thiết lập mật khẩu trên trình duyệt
+    OnboardingLink {
+        /// Thời hạn link (phút, mặc định 15)
+        #[arg(long, default_value_t = crate::auth::ONBOARDING_DEFAULT_MINS)]
+        minutes: u32,
+        /// Chỉ in mỗi URL ra stdout
+        #[arg(long)]
+        quiet: bool,
+    },
+    /// In lệnh SSH Tunnel giữ kết nối (chống Broken pipe) cho chế độ Sidecar
+    TunnelCmd,
     /// Đặt lại mật khẩu admin (huỷ mọi phiên đăng nhập)
     ResetPassword {
         /// Đổi luôn tên đăng nhập

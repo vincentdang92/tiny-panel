@@ -435,12 +435,12 @@ export function AiSettings() {
                     <Globe size={13} class="text-emerald-400 shrink-0" />
                     <span>{t.mcpPanelHttpsActive}</span>
                     <a
-                      href={`https://${panelInfo.panel_domain}`}
+                      href={panelInfo.entrance_url ?? `https://${panelInfo.panel_domain}`}
                       target="_blank"
                       rel="noreferrer"
                       class="font-mono underline hover:text-white inline-flex items-center gap-1"
                     >
-                      https://{panelInfo.panel_domain}
+                      {panelInfo.entrance_url ?? `https://${panelInfo.panel_domain}`}
                       <ExternalLink size={11} />
                     </a>
                   </span>

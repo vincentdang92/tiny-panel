@@ -30,11 +30,11 @@ curl -fsSL https://github.com/vincentdang92/tiny-panel/releases/latest/download/
 | Tuỳ chọn | Lệnh |
 |---|---|
 | Cài kèm Docker (khi chạy Sidecar) | `curl -fsSL …/install.sh \| sudo sh -s -- --sidecar --with-docker` |
-| Cài phiên bản cụ thể | `… \| sudo sh -s -- --version v0.6.2` |
+| Cài phiên bản cụ thể | `… \| sudo sh -s -- --version v0.7.0` |
 | Nâng cấp (giữ nguyên dữ liệu) | Chạy lại lệnh cài |
 | Gỡ cài (giữ dữ liệu / xoá sạch) | `… \| sudo sh -s -- --uninstall [--purge]` |
 
-Sau khi cài đặt trên VPS sạch (Standalone), bộ cài tự bật HTTPS cho Web UI (`https://tp-<hex>.<ip>.sslip.io`). Để kết nối AI Agent không cần SSH:
+Sau khi cài đặt trên VPS sạch (Standalone), bộ cài tự bật HTTPS cho Web UI (`https://tp-<hex>.<ip>.sslip.io`) kèm **cổng bí mật Stealth 404** (`/k9x4m2p7q8w3`) và **Link kích hoạt 1 lần sống 15 phút** — mọi bot/Shodan quét vào `/` hay `/api/auth/login` đều nhận `404` trắng rỗng. Để kết nối AI Agent không cần SSH:
 
 ```sh
 sudo tiny mcp-setup
@@ -50,7 +50,10 @@ Copy đoạn JSON in ra màn hình và dán vào `mcp_config.json` của **Antig
 sudo tiny status                  # CPU/RAM/ổ đĩa + danh sách container
 sudo tiny logs <container> -f     # Xem log realtime
 sudo tiny panel-domain --auto     # Bật HTTPS tự động (sslip.io) cho Web UI
+sudo tiny entrance [--rotate]     # Xem hoặc đổi đường dẫn bí mật (Stealth 404 Gate)
+sudo tiny onboarding-link         # Cấp lại link kích hoạt 1 lần (15 phút)
 sudo tiny mcp-setup               # Tạo Magic MCP URL dán 1 dòng (không cần SSH)
+sudo tiny tunnel-cmd              # In lệnh SSH Tunnel giữ kết nối (Sidecar)
 sudo tiny doctor <container>      # Chẩn đoán lỗi container (AI / Offline KB)
 sudo tiny clean                   # Dọn rác Docker (không bao giờ xoá volume)
 sudo tiny reset-password          # Đặt lại mật khẩu admin

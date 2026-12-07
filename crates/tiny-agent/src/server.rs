@@ -175,6 +175,7 @@ pub fn router(state: AppState) -> Router {
                 .post(set_panel_domain)
                 .delete(delete_panel_domain),
         )
+        .route("/api/settings/entrance/rotate", post(rotate_entrance))
         .route("/api/alerts", get(list_alerts))
         .route("/api/clean/preview", get(clean_preview))
         .route("/api/clean/run", post(clean_run))
@@ -232,6 +233,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/auth/login", post(login))
+        .route("/api/auth/onboarding", post(complete_onboarding))
         .route("/api/auth/status", get(auth_status))
         .route(
             "/api/mcp",
@@ -249,8 +251,161 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(protected)
         .fallback(ui::serve_asset)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            stealth_gate_layer,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), guard_layer))
         .with_state(state)
+}
+
+fn empty_404() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        "",
+    )
+        .into_response()
+}
+
+fn is_direct_local_request(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+    let Some(peer) = peer else { return false };
+    if !peer.ip().is_loopback() {
+        return false;
+    }
+    if headers.get("x-forwarded-proto").is_some()
+        || headers.get("x-real-client-ip").is_some()
+        || headers.get("x-forwarded-for").is_some()
+    {
+        return false;
+    }
+    match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(h) => matches!(
+            guard::host_without_port(h).as_str(),
+            "127.0.0.1" | "localhost" | "::1"
+        ),
+        None => true,
+    }
+}
+
+fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    query?
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
+}
+
+fn verify_onboarding_token(db: &Db, tok: &str) -> Option<i64> {
+    if !auth::is_valid_setup_token_shape(tok) {
+        return None;
+    }
+    let pending = db
+        .get_setting(caddy::ONBOARDING_DONE_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.trim() == "0");
+    if !pending {
+        return None;
+    }
+    let stored_hash = db
+        .get_setting(caddy::ONBOARDING_HASH_KEY)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let exp = db
+        .get_setting(caddy::ONBOARDING_EXPIRES_KEY)
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<i64>().ok())?;
+    if now_unix() > exp {
+        return None;
+    }
+    let actual_hash = sha256_hex(tok.as_bytes());
+    auth::ct_eq_str(&actual_hash, &stored_hash).then_some(exp)
+}
+
+async fn stealth_gate_layer(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/api/mcp" || path.starts_with("/api/mcp/") {
+        return next.run(req).await;
+    }
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    if is_direct_local_request(peer, req.headers()) {
+        return next.run(req).await;
+    }
+    let Ok(Some((slug, secret))) = caddy::get_entrance(&st.db) else {
+        return next.run(req).await;
+    };
+    if caddy::is_onboarding_expired(&st.db, now_unix()) {
+        return empty_404();
+    }
+
+    let expected_gate = auth::gate_cookie_value(&slug, &secret);
+    let trimmed = path.trim_matches('/');
+    if req.method() == axum::http::Method::GET && trimmed == slug {
+        let headers = req.headers();
+        let secure = peer.is_some_and(|p| is_https_request(p, headers, st.secure_cookie));
+        let setup_tok = query_param(req.uri().query(), "setup");
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::SEE_OTHER;
+        {
+            let h = resp.headers_mut();
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+        }
+        if let Some(tok) = setup_tok {
+            let client_ip = peer
+                .map(|p| real_client_ip(p, headers))
+                .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+            if st.limiter.check(client_ip).is_err() {
+                return empty_404();
+            }
+            let Some(exp) = verify_onboarding_token(&st.db, tok) else {
+                st.limiter.record_failure(client_ip);
+                return empty_404();
+            };
+            st.limiter.record_success(client_ip);
+            let remaining = (exp - now_unix()).clamp(60, 3600);
+            let h = resp.headers_mut();
+            h.insert(header::LOCATION, HeaderValue::from_static("/?onboarding=1"));
+            if let Ok(v) = HeaderValue::from_str(&auth::gate_cookie(&expected_gate, secure)) {
+                h.append(header::SET_COOKIE, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&auth::setup_cookie(tok, remaining, secure)) {
+                h.append(header::SET_COOKIE, v);
+            }
+            return resp;
+        }
+
+        let h = resp.headers_mut();
+        h.insert(header::LOCATION, HeaderValue::from_static("/"));
+        if let Ok(v) = HeaderValue::from_str(&auth::gate_cookie(&expected_gate, secure)) {
+            h.append(header::SET_COOKIE, v);
+        }
+        return resp;
+    }
+
+    let provided_gate = auth::cookie_value(req.headers(), auth::GATE_COOKIE);
+    if provided_gate
+        .as_deref()
+        .is_some_and(|g| auth::ct_eq_str(g, &expected_gate))
+    {
+        next.run(req).await
+    } else {
+        empty_404()
+    }
 }
 
 async fn guard_layer(State(st): State<AppState>, req: Request, next: Next) -> Response {
@@ -435,7 +590,119 @@ async fn auth_status(
         Some(t) => st.db.session_valid(&sha256_hex(t.as_bytes()), now_unix())?,
         None => false,
     };
-    Ok(Json(json!({ "authenticated": authenticated })))
+    let onboarding = auth::cookie_value(&headers, auth::SETUP_COOKIE)
+        .is_some_and(|t| verify_onboarding_token(&st.db, &t).is_some());
+    let entrance_url = if authenticated || onboarding {
+        match (
+            caddy::get_panel_domain(&st.db)?,
+            caddy::get_entrance_slug(&st.db)?,
+        ) {
+            (Some(pd), Some(slug)) => Some(format!("https://{pd}/{slug}")),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "authenticated": authenticated,
+        "onboarding": onboarding,
+        "entrance_url": entrance_url,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct OnboardingRequest {
+    #[serde(default)]
+    username: Option<String>,
+    new_password: String,
+}
+
+async fn complete_onboarding(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<OnboardingRequest>,
+) -> Result<Response, ApiError> {
+    let ip = real_client_ip(peer, &headers);
+    if let Err(wait) = st.limiter.check(ip) {
+        let mins = wait.as_secs().div_ceil(60).max(1);
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Thử quá nhiều lần. Thử lại sau {mins} phút"),
+        ));
+    }
+
+    let setup_ok = auth::cookie_value(&headers, auth::SETUP_COOKIE)
+        .is_some_and(|t| verify_onboarding_token(&st.db, &t).is_some());
+    if !setup_ok {
+        st.limiter.record_failure(ip);
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Link kích hoạt không hợp lệ hoặc đã hết hạn",
+        ));
+    }
+
+    auth::validate_new_password(&body.new_password)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+
+    let current_user = st
+        .db
+        .get_admin()?
+        .map(|a| a.username)
+        .unwrap_or_else(|| auth::DEFAULT_ADMIN.to_string());
+    let username = body
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(current_user);
+    if username.len() > 64
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Tên đăng nhập chỉ gồm chữ, số, '_', '-', '.' (tối đa 64 ký tự)",
+        ));
+    }
+
+    let new_password = body.new_password;
+    let new_hash = tokio::task::spawn_blocking(move || auth::hash_password(&new_password))
+        .await
+        .map_err(|e| anyhow!("hash task: {e}"))??;
+    st.db.set_admin(&username, &new_hash)?;
+    st.db.delete_all_sessions()?;
+    commands::remove_initial_password(&st.data_dir);
+    caddy::mark_onboarding_done(&st.db)?;
+
+    st.limiter.record_success(ip);
+    let ip_s = ip.to_string();
+    let (session_tok, session_hash) = auth::new_session_token()?;
+    let user_agent: Option<String> = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(200).collect());
+    st.db.create_session(
+        &session_hash,
+        now_unix() + SESSION_TTL_SECS,
+        Some(&ip_s),
+        user_agent.as_deref(),
+    )?;
+    st.db
+        .audit_best_effort(&username, "onboarding_completed", None, Some(&ip_s));
+
+    let secure_cookie = is_https_request(peer, &headers, st.secure_cookie);
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&auth::session_cookie(&session_tok, secure_cookie)) {
+        h.append(header::SET_COOKIE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&auth::clear_setup_cookie(secure_cookie)) {
+        h.append(header::SET_COOKIE, v);
+    }
+    Ok(resp)
 }
 
 async fn logout(
@@ -493,6 +760,7 @@ async fn change_password(
     st.db.set_admin(&admin.username, &new_hash)?;
     st.db.delete_all_sessions()?;
     commands::remove_initial_password(&st.data_dir);
+    let _ = caddy::mark_onboarding_done(&st.db);
     st.db
         .audit_best_effort(&admin.username, "password_changed", None, None);
     Ok((
@@ -1046,15 +1314,37 @@ async fn put_mode_setting(
     })))
 }
 
+fn panel_entrance_meta(
+    db: &Db,
+    panel_domain: Option<&str>,
+) -> (Option<String>, Option<String>, bool) {
+    let slug = caddy::get_entrance_slug(db).ok().flatten();
+    let url = match (panel_domain, slug.as_deref()) {
+        (Some(pd), Some(s)) => Some(format!("https://{pd}/{s}")),
+        _ => None,
+    };
+    let onboarding_pending = db
+        .get_setting(caddy::ONBOARDING_DONE_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.trim() == "0");
+    (slug, url, onboarding_pending)
+}
+
 async fn get_panel_domain(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
     let panel_domain = caddy::get_panel_domain(&st.db)?;
     let caddy_running = caddy::is_running(caddy::DEFAULT_ADMIN_URL).await;
     let public_ip = caddy::vps_public_ipv4().await.map(|ip| ip.to_string());
+    let (entrance_slug, entrance_url, onboarding_pending) =
+        panel_entrance_meta(&st.db, panel_domain.as_deref());
     Ok(Json(json!({
         "panel_domain": panel_domain,
         "caddy_running": caddy_running,
         "mode": st.current_mode(),
         "public_ip": public_ip,
+        "entrance_slug": entrance_slug,
+        "entrance_url": entrance_url,
+        "onboarding_pending": onboarding_pending,
     })))
 }
 
@@ -1070,8 +1360,10 @@ struct SetPanelDomainRequest {
 
 async fn set_panel_domain(
     State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<SetPanelDomainRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let caddy_running = caddy::is_running(caddy::DEFAULT_ADMIN_URL).await;
     if st.current_mode() != "standalone" {
         if caddy_running {
@@ -1122,17 +1414,56 @@ async fn set_panel_domain(
     };
 
     st.rebuild_allowed_hosts();
+    let (slug, secret) = caddy::ensure_entrance(&st.db)?;
+    let (entrance_slug, entrance_url, onboarding_pending) =
+        panel_entrance_meta(&st.db, Some(&panel_domain));
     st.db.audit_best_effort(
         &current_actor(&st),
         "panel_domain_set",
         Some(&panel_domain),
         None,
     );
-    Ok(Json(json!({
+
+    let secure_cookie = is_https_request(peer, &headers, st.secure_cookie);
+    let gate_val = auth::gate_cookie_value(&slug, &secret);
+    let mut resp = Json(json!({
         "ok": true,
         "panel_domain": panel_domain,
         "mode": st.current_mode(),
-    })))
+        "entrance_slug": entrance_slug,
+        "entrance_url": entrance_url,
+        "onboarding_pending": onboarding_pending,
+    }))
+    .into_response();
+    if let Ok(v) = HeaderValue::from_str(&auth::gate_cookie(&gate_val, secure_cookie)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    Ok(resp)
+}
+
+async fn rotate_entrance(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (slug, secret) = caddy::rotate_entrance(&st.db)?;
+    let pd = caddy::get_panel_domain(&st.db)?;
+    let entrance_url = pd.as_deref().map(|d| format!("https://{d}/{slug}"));
+    st.db
+        .audit_best_effort(&current_actor(&st), "entrance_rotated", Some(&slug), None);
+
+    let secure_cookie = is_https_request(peer, &headers, st.secure_cookie);
+    let gate_val = auth::gate_cookie_value(&slug, &secret);
+    let mut resp = Json(json!({
+        "ok": true,
+        "entrance_slug": slug,
+        "entrance_url": entrance_url,
+    }))
+    .into_response();
+    if let Ok(v) = HeaderValue::from_str(&auth::gate_cookie(&gate_val, secure_cookie)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    Ok(resp)
 }
 
 async fn delete_panel_domain(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -3069,6 +3400,218 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn stealth_entrance_hides_public_ui_and_enforces_15m_onboarding() {
+        let state = test_state();
+        let panel_host = "tp-deadbeef.1-1-1-1.sslip.io";
+        state
+            .db
+            .set_setting(caddy::PANEL_DOMAIN_KEY, panel_host)
+            .unwrap();
+        let (slug, _secret) = caddy::ensure_entrance(&state.db).unwrap();
+        let (raw_mcp_tok, prefix, hash) = auth::new_api_token().unwrap();
+        state
+            .db
+            .create_api_token("mcp-stealth", &prefix, &hash, "read", None)
+            .unwrap();
+        state.rebuild_allowed_hosts();
+
+        let db_handle = state.db.clone();
+        let app = router(state);
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+
+        let public_get = |uri: &str, cookies: Option<&str>| {
+            let mut b = Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header("x-real-client-ip", "203.0.113.55")
+                .extension(ConnectInfo(loopback));
+            if let Some(c) = cookies {
+                b = b.header(header::COOKIE, c);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+
+        // 1. Public UI & API paths return empty 404 without tiny_gate cookie.
+        for path in [
+            "/",
+            "/api/health",
+            "/api/auth/status",
+            "/wrongslug123",
+            "/assets/app.js",
+        ] {
+            let resp = app.clone().oneshot(public_get(path, None)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path={path}");
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert!(bytes.is_empty(), "404 must return 0 bytes for {path}");
+        }
+
+        // 2. Direct loopback SSH tunnel still bypasses stealth gate.
+        let (status, _, _) =
+            send(&app, req("GET", "/api/health").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 3. Magic MCP URL bypasses stealth gate independently.
+        let (status, _, _) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/mcp/{raw_mcp_tok}"))
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 4. GET /<slug> sets tiny_gate + redirects 303 -> /; unauthenticated status hides entrance_url.
+        let resp = app
+            .clone()
+            .oneshot(public_get(&format!("/{slug}"), None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/");
+        let gate_cookie_hdr = resp.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(gate_cookie_hdr.starts_with("tiny_gate=") && gate_cookie_hdr.ends_with("; Secure"));
+        let gate_pair = gate_cookie_hdr.split(';').next().unwrap().to_string();
+
+        let (status, _, st_json) =
+            send(&app, public_get("/api/auth/status", Some(&gate_pair))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(st_json["authenticated"], false);
+        assert!(st_json["entrance_url"].is_null());
+
+        // 5. Log in and rotate entrance -> old tiny_gate becomes 404, response issues new valid tiny_gate.
+        let (status, login_hdrs, _) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header("x-real-client-ip", "203.0.113.55")
+                .header(header::COOKIE, &gate_pair)
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(
+                    json!({ "username": "admin", "password": PASSWORD }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sess_pair = login_hdrs[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (status, rot_hdrs, rot_body) = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings/entrance/rotate")
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header(header::COOKIE, format!("{gate_pair}; {sess_pair}"))
+                .extension(ConnectInfo(loopback))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_slug = rot_body["entrance_slug"].as_str().unwrap().to_string();
+        assert_ne!(new_slug, slug);
+        let new_gate_pair = rot_hdrs[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (status, _, _) = send(&app, public_get("/api/health", Some(&gate_pair))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = send(&app, public_get("/api/health", Some(&new_gate_pair))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 6. One-time 15m onboarding flow: GET /<new_slug>?setup=<tok> -> POST /api/auth/onboarding -> replay blocked.
+        let (onb_slug, setup_tok, _exp) = caddy::create_onboarding_token(&db_handle, 15).unwrap();
+        assert_eq!(onb_slug, new_slug);
+        let resp = app
+            .clone()
+            .oneshot(public_get(&format!("/{new_slug}?setup={setup_tok}"), None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/?onboarding=1");
+        let set_cookies: Vec<String> = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
+            .collect();
+        let onb_cookies = set_cookies.join("; ");
+
+        let (status, _, st_onb) =
+            send(&app, public_get("/api/auth/status", Some(&onb_cookies))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(st_onb["onboarding"], true);
+        assert_eq!(
+            st_onb["entrance_url"],
+            format!("https://{panel_host}/{new_slug}")
+        );
+
+        let onb_req = || {
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/onboarding")
+                .header(header::HOST, panel_host)
+                .header("x-forwarded-proto", "https")
+                .header("x-real-client-ip", "203.0.113.55")
+                .header(header::COOKIE, &onb_cookies)
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(ConnectInfo(loopback))
+                .body(Body::from(
+                    json!({ "new_password": "brand-new-password-456" }).to_string(),
+                ))
+                .unwrap()
+        };
+        let (status, onb_hdrs, _) = send(&app, onb_req()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(onb_hdrs
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|v| v.to_str().unwrap().starts_with("tiny_session=")));
+
+        // Replaying the same onboarding setup cookie fails once consumed.
+        let (status, _, _) = send(&app, onb_req()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // 7. Expired onboarding locks even GET /<new_slug> to empty 404, while loopback SSH tunnel still works.
+        caddy::create_onboarding_token(&db_handle, 15).unwrap();
+        db_handle
+            .set_setting(caddy::ONBOARDING_EXPIRES_KEY, &(now_unix() - 5).to_string())
+            .unwrap();
+        let (status, _, _) = send(&app, public_get(&format!("/{new_slug}"), None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) =
+            send(&app, req("GET", "/api/health").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK);
     }
 }

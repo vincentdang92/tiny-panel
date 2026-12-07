@@ -25,11 +25,11 @@ flowchart LR
   AGENT -- "Docker Socket\n(Security Shield + Rollback)" --> APPS["Hardened Containers\n(WordPress, n8n, Node, Python...)"]
 ```
 
-| Capability | **TinyPanel (`v0.6.2`)** | Coolify | Dokploy | Portainer |
+| Capability | **TinyPanel (`v0.7.0`)** | Coolify | Dokploy | Portainer |
 |---|---|---|---|---|
 | **Idle Memory Footprint** | **~5 MB RAM** | 2 GB+ recommended | 2 GB+ recommended | ~150–300 MB |
 | **Native AI Agent MCP Server** | **Built-in (`0 MB` extra)** | External / third-party | External / third-party | No |
-| **Zero-SSH Auto-HTTPS (`sslip.io`)** | **1-click (`tp-<hex>.<ip>.sslip.io`)** | Requires domain/DNS setup | Requires Traefik setup | Manual proxy |
+| **Zero-SSH Auto-HTTPS + Stealth 404** | **1-click `sslip.io` + secret path (404 gate)** | Public login on `/` | Public login on `/` | Manual proxy |
 | **Runs Alongside Existing Panels** | **Sidecar mode (no port 80/443 conflict)** | Needs clean VPS | Needs clean VPS | Host Docker only |
 | **Container Security Shield** | **Built-in Compose blocker & hardener** | Manual Compose | Manual Compose | Manual Compose |
 | **Secret Redaction & Volume Guard** | **Automatic (`tp_`, JWT, keys, DB URLs)** | Partial | Partial | No |
@@ -46,7 +46,7 @@ curl -fsSL https://github.com/vincentdang92/tiny-panel/releases/latest/download/
 
 *(Running alongside Coolify, aaPanel, Dokploy, or Nginx? Add `--sidecar` — TinyPanel detects existing proxies automatically and never touches ports `80`/`443`.)*
 
-On a clean VPS (**Standalone mode**), the installer sets up 1 GB Swap (when RAM < 2 GB), Docker with `10 MB x 3` log rotation, UFW firewall (with Cloud Metadata SSRF protection), Caddy HTTPS, and automatically generates a non-guessable HTTPS panel domain (`https://tp-<hex>.<ip>.sslip.io`).
+On a clean VPS (**Standalone mode**), the installer sets up 1 GB Swap (when RAM < 2 GB), Docker with `10 MB x 3` log rotation, UFW firewall (with Cloud Metadata SSRF protection), Caddy HTTPS, an unguessable HTTPS panel domain (`https://tp-<hex>.<ip>.sslip.io`), and a **1-time 15-minute setup link** behind a **12-char Stealth Entrance Path** (`/<slug>?setup=tps_...`). Scanners hitting `/` or `/api/auth/login` receive an empty `404`.
 
 Next, generate your **1-Line Magic MCP URL**:
 
@@ -90,9 +90,13 @@ TinyPanel is built with strict invariants audited continuously in Rust (`cargo c
 
 1. **Zero Shell Injection:** Never invokes `sh -c` in the agent; all container, proxy, and build operations use Bollard APIs, Caddy JSON Admin API, or explicit `Command::new` argv arrays.
 2. **Hardened Caddy & Anti-Spoofing Proxy:** Panel routes enforce `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, strict CSP, and strip `Server`/`X-Powered-By`. Client IPs (`X-Real-Client-Ip`) and `X-Forwarded-Proto` are trusted **only** over loopback from Caddy.
-3. **Protected MCP Transport:** Supports MCP `2025-03-26` Streamable HTTP with `Origin` / `Sec-Fetch-Site: cross-site` CSRF rejection, proxied plain-HTTP rejection, per-IP brute-force rate limiting, scoped SHA-256 hashed tokens (`read`, `deploy`, `admin`), and `Cache-Control: no-store`.
-4. **Automatic Secret Redaction:** `tiny_core::redact` scrubs `tp_` tokens, JWTs, API keys, private keys, and DB credentials before logs reach LLMs, Telegram alerts, MCP callers, or SQLite memory.
-5. **Tamper-Evident Audit Log & Argon2id Sessions:** SQLite hash-chained audit triggers + OWASP low-memory Argon2id (`7 MiB`, `t=5`) + `HttpOnly; SameSite=Strict` cookies.
+3. **4-Tier Stealth Access (Invisible to Scanners & Shodan):**
+   - *Tier 1 (15-Min One-Time Onboarding):* Fresh installs lock public Web UI access automatically after 15 minutes (`404`) if initial setup isn't completed (`tiny onboarding-link` re-issues).
+   - *Tier 2 (Stealth 404 Secret Entrance):* Only `GET /<12-char-slug>` unlocks an `HttpOnly; Secure; SameSite=Strict` gate cookie (`tiny_gate`); every other unauthenticated path returns a 0-byte `404` (`tiny entrance --rotate` revokes old links instantly).
+   - *Tier 3 (Hardened SSH Keepalive):* Direct `127.0.0.1:7878` SSH tunnels always bypass the public gate (`tiny tunnel-cmd`).
+4. **Protected MCP Transport:** Supports MCP `2025-03-26` Streamable HTTP with `Origin` / `Sec-Fetch-Site: cross-site` CSRF rejection, proxied plain-HTTP rejection, per-IP brute-force rate limiting, scoped SHA-256 hashed tokens (`read`, `deploy`, `admin`), and `Cache-Control: no-store`.
+5. **Automatic Secret Redaction:** `tiny_core::redact` scrubs `tp_`, `tps_`, JWTs, API keys, private keys, and DB credentials before logs reach LLMs, Telegram alerts, MCP callers, or SQLite memory.
+6. **Tamper-Evident Audit Log & Argon2id Sessions:** SQLite hash-chained audit triggers + OWASP low-memory Argon2id (`7 MiB`, `t=5`) + `HttpOnly; SameSite=Strict` cookies.
 
 See [SECURITY.md](SECURITY.md) for responsible disclosure and verification commands.
 
@@ -106,7 +110,10 @@ See [SECURITY.md](SECURITY.md) for responsible disclosure and verification comma
 | Force Sidecar + install Docker only | `curl -fsSL …/install.sh \| sudo sh -s -- --sidecar --with-docker` |
 | Upgrade (preserves SQLite data & containers) | Re-run the install command |
 | Generate 1-line Magic MCP URL (no SSH) | `sudo tiny mcp-setup [--scope read\|deploy\|admin] [--days 90]` |
+| Show / rotate Stealth 404 Secret Entrance | `sudo tiny entrance [--rotate]` |
+| Re-issue 15-min one-time setup link | `sudo tiny onboarding-link [--minutes 15]` |
 | Manage panel HTTPS domain (`sslip.io` or custom) | `sudo tiny panel-domain [--auto \| --domain panel.example.com \| --off \| --show]` |
+| Print keepalive SSH tunnel command (Sidecar) | `sudo tiny tunnel-cmd` |
 | Live host & container summary | `sudo tiny status` |
 | AI crash diagnosis / Disk prune (never touches volumes) | `sudo tiny doctor <container>` · `sudo tiny clean` |
 | Uninstall (keep data / purge all) | `curl -fsSL …/install.sh \| sudo sh -s -- --uninstall [--purge]` |

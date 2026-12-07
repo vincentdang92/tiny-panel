@@ -12,11 +12,16 @@ use serde_json::{json, Value};
 
 use crate::auth;
 use crate::docker::DockerService;
-use crate::store::{Db, DomainRecord};
+use crate::store::{now_unix, Db, DomainRecord};
 
 pub const DEFAULT_ADMIN_URL: &str = "http://127.0.0.1:2019";
 pub const PANEL_DOMAIN_KEY: &str = "panel_domain";
 pub const PANEL_UPSTREAM_KEY: &str = "panel_upstream";
+pub const ENTRANCE_SLUG_KEY: &str = "panel_entrance_slug";
+pub const GATE_SECRET_KEY: &str = "panel_gate_secret";
+pub const ONBOARDING_HASH_KEY: &str = "panel_onboarding_hash";
+pub const ONBOARDING_EXPIRES_KEY: &str = "panel_onboarding_expires";
+pub const ONBOARDING_DONE_KEY: &str = "panel_onboarding_done";
 const DEFAULT_PANEL_UPSTREAM: &str = "127.0.0.1:7878";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -444,6 +449,7 @@ pub async fn set_panel_domain(
             return Err(e);
         }
     }
+    ensure_entrance(db)?;
     Ok(Some(domain))
 }
 
@@ -462,6 +468,83 @@ pub async fn enable_auto_panel_domain(
     set_panel_domain(admin_url, db, docker, Some(&domain), upstream, false)
         .await?
         .ok_or_else(|| anyhow!("Không lưu được panel domain"))
+}
+
+pub fn get_entrance_slug(db: &Db) -> Result<Option<String>> {
+    Ok(db
+        .get_setting(ENTRANCE_SLUG_KEY)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+pub fn get_entrance(db: &Db) -> Result<Option<(String, String)>> {
+    let slug = db
+        .get_setting(ENTRANCE_SLUG_KEY)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let secret = db
+        .get_setting(GATE_SECRET_KEY)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(slug.zip(secret))
+}
+
+/// Returns the existing `(slug, secret)` pair or generates and persists a new pair if missing.
+pub fn ensure_entrance(db: &Db) -> Result<(String, String)> {
+    if let Some(pair) = get_entrance(db)? {
+        return Ok(pair);
+    }
+    rotate_entrance(db)
+}
+
+/// Generates a fresh 12-char Stealth Entrance slug and 64-char hex secret, immediately
+/// invalidating any previously issued `tiny_gate` cookies.
+pub fn rotate_entrance(db: &Db) -> Result<(String, String)> {
+    let slug = auth::generate_entrance_slug()?;
+    let secret = auth::hex(&auth::random_bytes::<32>()?);
+    db.set_setting(ENTRANCE_SLUG_KEY, &slug)?;
+    db.set_setting(GATE_SECRET_KEY, &secret)?;
+    Ok((slug, secret))
+}
+
+/// Issues a one-time onboarding token (`tps_...`) valid for `minutes` (clamped to `1..=1440`)
+/// and ensures a Stealth Entrance slug exists.
+pub fn create_onboarding_token(db: &Db, minutes: u32) -> Result<(String, String, i64)> {
+    let (slug, _) = ensure_entrance(db)?;
+    let (raw, hash) = auth::new_onboarding_token()?;
+    let mins = minutes.clamp(1, 1440) as i64;
+    let expires_at = now_unix() + mins * 60;
+    db.set_setting(ONBOARDING_HASH_KEY, &hash)?;
+    db.set_setting(ONBOARDING_EXPIRES_KEY, &expires_at.to_string())?;
+    db.set_setting(ONBOARDING_DONE_KEY, "0")?;
+    Ok((slug, raw, expires_at))
+}
+
+/// Clears the active onboarding token and marks first-run public onboarding complete.
+pub fn mark_onboarding_done(db: &Db) -> Result<()> {
+    db.set_setting(ONBOARDING_DONE_KEY, "1")?;
+    db.set_setting(ONBOARDING_HASH_KEY, "")?;
+    db.set_setting(ONBOARDING_EXPIRES_KEY, "")?;
+    Ok(())
+}
+
+/// Returns `true` when first-run public onboarding is still pending (`"0"`) and past expiry.
+pub fn is_onboarding_expired(db: &Db, now: i64) -> bool {
+    let pending = db
+        .get_setting(ONBOARDING_DONE_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.trim() == "0");
+    if !pending {
+        return false;
+    }
+    let exp = db
+        .get_setting(ONBOARDING_EXPIRES_KEY)
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    now > exp
 }
 
 #[cfg(test)]
@@ -540,5 +623,27 @@ mod tests {
             handle[1]["headers"]["request"]["set"]["X-Forwarded-Proto"][0],
             "{http.request.scheme}"
         );
+    }
+
+    #[test]
+    fn entrance_rotation_and_onboarding_expiry() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(get_entrance(&db).unwrap().is_none());
+
+        let (s1, k1) = ensure_entrance(&db).unwrap();
+        assert_eq!(s1.len(), 12);
+        assert_eq!(ensure_entrance(&db).unwrap(), (s1.clone(), k1.clone()));
+
+        let (s2, k2) = rotate_entrance(&db).unwrap();
+        assert_ne!((s1, k1), (s2.clone(), k2));
+
+        let (slug, tok, exp) = create_onboarding_token(&db, 15).unwrap();
+        assert_eq!(slug, s2);
+        assert!(auth::is_valid_setup_token_shape(&tok));
+        assert!(!is_onboarding_expired(&db, exp - 10));
+        assert!(is_onboarding_expired(&db, exp + 1));
+
+        mark_onboarding_done(&db).unwrap();
+        assert!(!is_onboarding_expired(&db, exp + 10_000));
     }
 }

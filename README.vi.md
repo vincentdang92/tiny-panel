@@ -12,7 +12,7 @@
 - 🪶 Một file binary tĩnh ~5 MB, chạy nền chỉ tốn **~5 MB RAM** (Coolify/Dokploy thường yêu cầu từ 2 GB RAM trở lên).
 - ✨ **Zero-SSH Cho No-Code / Low-Code:** Ở chế độ Standalone (Caddy), tự động cấp domain HTTPS ngẫu nhiên `https://tp-<hex>.<ip>.sslip.io` qua `tiny panel-domain --auto` (hoặc tên miền riêng) và tạo **Magic MCP URL** (`tiny mcp-setup`) dán 1 dòng vào Antigravity / Cursor / Claude / n8n — không cần SSH key hay mua tên miền; siết HSTS, CSP, chặn giả mạo `X-Real-Client-Ip`/`X-Forwarded-Proto`, rate-limit chống brute-force token, chặn CSRF `Origin`/`Sec-Fetch-Site: cross-site` và tự che `tp_...` trong mọi log.
 - 🔌 **AI-Native MCP Server (`0 MB` RAM rỗi):** Kết nối AI Agent qua **Magic MCP URL** (`POST /api/mcp/<token>` chuẩn Streamable HTTP `2025-03-26`), HTTP Bearer (`POST /api/mcp`), hoặc SSH STDIO (`tiny mcp`) với **Scoped API Token (`tp_...`)** để AI cài app, chẩn đoán lỗi, hoặc build & deploy mã nguồn (`tiny_deploy_source`) trực tiếp từ IDE ra web HTTPS.
-- 🧠 **Cẩm nang Nội bộ & Trí Nhớ Tự Học (`< 1 ms`, `0 MB` RAM):** Tích hợp sẵn hướng dẫn **18 ứng dụng**, **40+ bộ nhận diện lỗi Docker/SSL/DB**, **Bác sĩ Offline không cần API Key** và tự học các ca sửa lỗi thành công qua SQLite.
+- 🧠 **Cẩm nang Nội bộ & Trợ lý AI Agentic (`v0.8.0`):** Định tuyến 3 làn (`< 1 ms` offline KB, đọc log/mount/rác trực tiếp không cần key, hoặc vòng lặp ReAct SafeRead 3 bước kèm tự sửa JSON), phát trực tiếp **Tool Trace (SSE)**, **Pre-Flight Risk Guard** chấm điểm rủi ro + cảnh báo RAM/Stateless, **tự xác minh container sau khi chạy** và lưu lịch sử hội thoại đã che bí mật trong SQLite.
 - 🛡️ **Khiên Bảo Mật Container & Chống Stateless mất data:** 18 template siết `no-new-privileges`, `pids_limit`, `cap_drop: NET_RAW`, mạng DB `internal: true`; chặn Compose nguy hiểm (`privileged`, `docker.sock`, `/etc`…); cảnh báo mount ổ đĩa tránh mất dữ liệu khi cập nhật; Caddy thêm Security Headers & **Khoá mật khẩu ngoài cửa (Basic Auth)**.
 - 📦 **Sao lưu & Khôi phục 1-Click:** Đóng gói cấu hình + volume thành `.tar.gz` stream trực tiếp không ngốn RAM; quản lý `.env`, giới hạn RAM, cập nhật & hoàn tác (Rollback) 1-click.
 - 🤝 **2 chế độ linh hoạt:** **Standalone** (tự cài Swap 1 GB, Docker, UFW chặn SSRF Cloud Metadata, Caddy SSL) hoặc **Sidecar** (chạy kèm aaPanel / Coolify / Dokploy / Nginx hiện có mà không đụng port 80/443).
@@ -30,7 +30,7 @@ curl -fsSL https://github.com/vincentdang92/tiny-panel/releases/latest/download/
 | Tuỳ chọn | Lệnh |
 |---|---|
 | Cài kèm Docker (khi chạy Sidecar) | `curl -fsSL …/install.sh \| sudo sh -s -- --sidecar --with-docker` |
-| Cài phiên bản cụ thể | `… \| sudo sh -s -- --version v0.7.0` |
+| Cài phiên bản cụ thể | `… \| sudo sh -s -- --version v0.8.0` |
 | Nâng cấp (giữ nguyên dữ liệu) | Chạy lại lệnh cài |
 | Gỡ cài (giữ dữ liệu / xoá sạch) | `… \| sudo sh -s -- --uninstall [--purge]` |
 

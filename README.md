@@ -25,11 +25,12 @@ flowchart LR
   AGENT -- "Docker Socket\n(Security Shield + Rollback)" --> APPS["Hardened Containers\n(WordPress, n8n, Node, Python...)"]
 ```
 
-| Capability | **TinyPanel (`v0.7.0`)** | Coolify | Dokploy | Portainer |
+| Capability | **TinyPanel (`v0.8.0`)** | Coolify | Dokploy | Portainer |
 |---|---|---|---|---|
 | **Idle Memory Footprint** | **~5 MB RAM** | 2 GB+ recommended | 2 GB+ recommended | ~150–300 MB |
 | **Native AI Agent MCP Server** | **Built-in (`0 MB` extra)** | External / third-party | External / third-party | No |
 | **Zero-SSH Auto-HTTPS + Stealth 404** | **1-click `sslip.io` + secret path (404 gate)** | Public login on `/` | Public login on `/` | Manual proxy |
+| **Self-Verifying Support Agent** | **3-lane ReAct SafeRead + Pre-Flight Risk + Post-Verify** | No | No | No |
 | **Runs Alongside Existing Panels** | **Sidecar mode (no port 80/443 conflict)** | Needs clean VPS | Needs clean VPS | Host Docker only |
 | **Container Security Shield** | **Built-in Compose blocker & hardener** | Manual Compose | Manual Compose | Manual Compose |
 | **Secret Redaction & Volume Guard** | **Automatic (`tp_`, JWT, keys, DB URLs)** | Partial | Partial | No |
@@ -78,6 +79,7 @@ Ask your AI coding agent: *"Check VPS health and deploy this project as a live H
 - **Container Security Shield:** Rejects dangerous Compose directives (`privileged: true`, `docker.sock` mounts, host `/etc` binds, unsafe capabilities), enforces `no-new-privileges`, `pids_limit`, `cap_drop: NET_RAW`, internal DB networks, and optional Caddy Basic Auth password lock.
 - **Anti-Stateless Volume Guard:** Inspects container mounts before updates and warns if user data lacks persistent volumes.
 - **Embedded Knowledge Base & Self-Learning Memory (`< 1 ms`, `0 MB` idle):** 18 app playbooks + 40+ Docker/SSL/OOM/DB crash signatures work **100% offline without an LLM API key**, plus SQLite incident memory that learns verified fixes across restarts.
+- **Agentic Support Helper (`AI Flow Engineering 20/80`):** Uses 3-lane routing (`kb_fast` <1ms, `offline_tools` live read-only inspection, `react_llm` bounded 3-step SafeRead ReAct + JSON auto-repair), streams live SSE **Tool Trace** steps, enforces a **Pre-Flight Risk Guard** (`Low`/`Medium`/`High` + low-RAM / Stateless warnings + per-action checkboxes), verifies live container health after execution, and persists redacted chat history in SQLite.
 - **AI Doctor ("Why did my app crash?"):** Optional BYOK (Google Gemini, OpenAI, Anthropic, or local Ollama) with automatic secret redaction and Telegram / Webhook instant crash alerts.
 - **1-Click Streaming Backups & Visual Stack Editor:** Streams configs + volumes into `.tar.gz` archives without buffering in RAM; inspect `.env` secrets, tune memory limits, update images, or roll back in 1 click.
 - **Bilingual UI (English & Vietnamese):** Embedded into the binary via `rust-embed` with smooth real-time area charts.

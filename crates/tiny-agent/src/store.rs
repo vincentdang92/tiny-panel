@@ -119,6 +119,19 @@ CREATE TABLE api_tokens (
 );
 CREATE INDEX api_tokens_hash ON api_tokens (token_hash);
 "#,
+    r#"
+CREATE TABLE chat_messages (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts             INTEGER NOT NULL,
+    role           TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    lane           TEXT NOT NULL DEFAULT '',
+    trace_json     TEXT NOT NULL DEFAULT '[]',
+    plan_json      TEXT NOT NULL DEFAULT '[]',
+    followups_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX chat_messages_ts ON chat_messages (id DESC);
+"#,
 ];
 
 pub fn now_unix() -> i64 {
@@ -153,6 +166,18 @@ pub struct AuditEntry {
     pub action: String,
     pub target: Option<String>,
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatRecord {
+    pub id: i64,
+    pub ts: i64,
+    pub role: String,
+    pub content: String,
+    pub lane: String,
+    pub trace_json: String,
+    pub plan_json: String,
+    pub followups_json: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -894,6 +919,74 @@ impl Db {
             .execute("DELETE FROM api_tokens WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
+
+    // ---- persistent chat thread (bounded + redacted) ----
+
+    pub fn append_chat_message(
+        &self,
+        role: &str,
+        content: &str,
+        lane: &str,
+        trace_json: &str,
+        plan_json: &str,
+        followups_json: &str,
+    ) -> Result<i64> {
+        let role = if role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        let content = tiny_core::redact::redact_text(content.trim())
+            .chars()
+            .take(4000)
+            .collect::<String>();
+        let lane = lane.trim().chars().take(32).collect::<String>();
+        let trace_json = tiny_core::redact::redact_text(trace_json);
+        let followups_json = tiny_core::redact::redact_text(followups_json);
+        let now = now_unix();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO chat_messages (ts, role, content, lane, trace_json, plan_json, followups_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![now, role, content, lane, trace_json, plan_json, followups_json],
+        )?;
+        let id = conn.last_insert_rowid();
+        let _ = conn.execute(
+            "DELETE FROM chat_messages WHERE id NOT IN (SELECT id FROM chat_messages ORDER BY id DESC LIMIT 60)",
+            [],
+        );
+        Ok(id)
+    }
+
+    pub fn list_chat_messages(&self, limit: usize) -> Result<Vec<ChatRecord>> {
+        let limit = limit.clamp(1, 60) as i64;
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, role, content, lane, trace_json, plan_json, followups_json
+             FROM chat_messages ORDER BY id DESC LIMIT ?1",
+        )?;
+        let mut items: Vec<ChatRecord> = stmt
+            .query_map(params![limit], |r| {
+                Ok(ChatRecord {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    lane: r.get(4)?,
+                    trace_json: r.get(5)?,
+                    plan_json: r.get(6)?,
+                    followups_json: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        items.reverse();
+        Ok(items)
+    }
+
+    pub fn clear_chat_messages(&self) -> Result<usize> {
+        let n = self.lock().execute("DELETE FROM chat_messages", [])?;
+        Ok(n)
+    }
 }
 
 fn row_to_api_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApiTokenRecord> {
@@ -1077,5 +1170,43 @@ mod tests {
         assert_eq!(db.list_api_tokens().unwrap().len(), 1);
         assert!(db.delete_api_token(rec.id).unwrap());
         assert!(db.list_api_tokens().unwrap().is_empty());
+    }
+
+    #[test]
+    fn chat_messages_redact_and_bound() {
+        let db = Db::open_in_memory().unwrap();
+        db.append_chat_message(
+            "user",
+            "password=hunter2 token=tp_AbCdEf0123456789GhIjKlMn setup=tps_AbCdEf0123456789GhIjKlMn",
+            "",
+            r#"[{"tool":"read_logs","summary":"Bearer secret123"}]"#,
+            "[]",
+            r#"["check tp_AbCdEf0123456789GhIjKlMn"]"#,
+        )
+        .unwrap();
+        let first = &db.list_chat_messages(10).unwrap()[0];
+        assert!(!first.content.contains("hunter2"));
+        assert!(!first.content.contains("tp_AbCdEf"));
+        assert!(!first.content.contains("tps_AbCdEf"));
+        assert!(!first.trace_json.contains("secret123"));
+        assert!(!first.followups_json.contains("tp_AbCdEf"));
+
+        for i in 0..70 {
+            db.append_chat_message(
+                "assistant",
+                &format!("msg {i}"),
+                "kb_fast",
+                "[]",
+                "[]",
+                "[]",
+            )
+            .unwrap();
+        }
+        let all = db.list_chat_messages(100).unwrap();
+        assert_eq!(all.len(), 60);
+        assert_eq!(all.last().unwrap().content, "msg 69");
+
+        assert_eq!(db.clear_chat_messages().unwrap(), 60);
+        assert!(db.list_chat_messages(10).unwrap().is_empty());
     }
 }

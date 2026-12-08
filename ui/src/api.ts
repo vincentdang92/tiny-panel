@@ -279,6 +279,16 @@ export interface QuickDeployResult {
   playbook?: KbPlaybookView | null;
 }
 
+export type RiskLevel = "low" | "medium" | "high";
+
+export interface ToolTraceStep {
+  tool: string;
+  target: string;
+  summary: string;
+  duration_ms: number;
+  ok: boolean;
+}
+
 export interface ChatMsg {
   role: "user" | "assistant";
   content: string;
@@ -288,24 +298,45 @@ export type PlannedAction =
   | { type: "deploy_template"; template: string; name?: string | null; domain?: string | null }
   | { type: "container_action"; container: string; action: string }
   | { type: "attach_domain"; domain: string; container: string; port: number }
+  | { type: "backup_stack"; stack: string }
+  | { type: "update_stack"; stack: string }
+  | { type: "rollback_stack"; stack: string }
   | { type: "clean_docker" }
   | { type: "diagnose"; container: string };
 
 export interface PlanItem {
   action: PlannedAction;
   summary: string;
+  risk: RiskLevel;
+  warnings: string[];
 }
 
 export interface ChatReply {
   reply: string;
   actions: PlanItem[];
   fallback: boolean;
+  lane: string;
+  tool_trace: ToolTraceStep[];
+  followups: string[];
+}
+
+export interface ChatHistoryRecord {
+  id: number;
+  ts: number;
+  role: "user" | "assistant";
+  content: string;
+  lane: string;
+  tool_trace: ToolTraceStep[];
+  actions: PlanItem[];
+  followups: string[];
 }
 
 export interface ActionResult {
   summary: string;
   ok: boolean;
   message: string;
+  verified?: boolean | null;
+  verify_note?: string | null;
 }
 
 export interface StackEnvItem {

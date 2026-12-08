@@ -193,6 +193,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/stacks/security-check", post(check_stack_security))
         .route("/api/stacks/quick", post(quick_deploy))
         .route("/api/chat", post(chat))
+        .route("/api/chat/stream", post(chat_stream))
+        .route(
+            "/api/chat/history",
+            get(chat_history).delete(clear_chat_history),
+        )
         .route("/api/chat/execute", post(chat_execute))
         .route("/api/kb", get(get_kb))
         .route("/api/kb/learned", post(add_kb_learned))
@@ -1875,7 +1880,7 @@ async fn quick_deploy(
     Ok(Json(res))
 }
 
-// ---- assistant (chat + approve-to-run) ----
+// ---- assistant (chat + SSE stream + approve-to-run + verify) ----
 
 fn assistant_env<'a>(st: &'a AppState, mode: &'a str) -> assistant::Env<'a> {
     assistant::Env {
@@ -1887,6 +1892,35 @@ fn assistant_env<'a>(st: &'a AppState, mode: &'a str) -> assistant::Env<'a> {
     }
 }
 
+fn persist_chat_turn(db: &Db, user_msg: &str, reply: &ChatReply) {
+    let _ = db.append_chat_message("user", user_msg, "", "[]", "[]", "[]");
+    let trace_json = serde_json::to_string(&reply.tool_trace).unwrap_or_else(|_| "[]".into());
+    let plan_json = serde_json::to_string(&reply.actions).unwrap_or_else(|_| "[]".into());
+    let followups_json = serde_json::to_string(&reply.followups).unwrap_or_else(|_| "[]".into());
+    let _ = db.append_chat_message(
+        "assistant",
+        &reply.reply,
+        &reply.lane,
+        &trace_json,
+        &plan_json,
+        &followups_json,
+    );
+}
+
+fn resolve_chat_history(db: &Db, supplied: Vec<ChatMsg>) -> Vec<ChatMsg> {
+    if !supplied.is_empty() {
+        return supplied;
+    }
+    db.list_chat_messages(10)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| ChatMsg {
+            role: r.role,
+            content: r.content,
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatRequest {
     message: String,
@@ -1894,6 +1928,31 @@ struct ChatRequest {
     history: Vec<ChatMsg>,
     #[serde(default)]
     lang: Option<String>,
+}
+
+async fn chat_history(State(st): State<AppState>) -> Result<Json<Vec<Value>>, ApiError> {
+    let rows = st.db.list_chat_messages(50)?;
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "ts": r.ts,
+                "role": r.role,
+                "content": r.content,
+                "lane": r.lane,
+                "tool_trace": serde_json::from_str::<Value>(&r.trace_json).unwrap_or_else(|_| json!([])),
+                "actions": serde_json::from_str::<Value>(&r.plan_json).unwrap_or_else(|_| json!([])),
+                "followups": serde_json::from_str::<Value>(&r.followups_json).unwrap_or_else(|_| json!([])),
+            })
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+async fn clear_chat_history(State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    st.db.clear_chat_messages()?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn chat(
@@ -1905,15 +1964,68 @@ async fn chat(
     }
     let lang = assistant::norm_lang(body.lang.as_deref());
     let mode = st.current_mode();
-    let reply = assistant::chat(
-        &assistant_env(&st, &mode),
-        lang,
-        &body.history,
-        &body.message,
-    )
-    .await
-    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let history = resolve_chat_history(&st.db, body.history);
+    let reply = assistant::chat(&assistant_env(&st, &mode), lang, &history, &body.message)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    persist_chat_turn(&st.db, &body.message, &reply);
     Ok(Json(reply))
+}
+
+async fn chat_stream(
+    State(st): State<AppState>,
+    Json(body): Json<ChatRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    if body.message.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Tin nhắn trống"));
+    }
+    let lang = assistant::norm_lang(body.lang.as_deref());
+    let history = resolve_chat_history(&st.db, body.history);
+    let (sse_tx, sse_rx) = mpsc::channel::<Event>(24);
+    let (step_tx, mut step_rx) = mpsc::channel::<assistant::ToolTraceStep>(16);
+
+    let st_bg = st.clone();
+    let msg_bg = body.message.clone();
+    let lang_bg = lang.to_string();
+    let mode_bg = st.current_mode();
+
+    tokio::spawn(async move {
+        let forward_tx = sse_tx.clone();
+        let fwd = tokio::spawn(async move {
+            while let Some(step) = step_rx.recv().await {
+                if let Ok(ev) = Event::default().event("step").json_data(&step) {
+                    if forward_tx.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let env = assistant_env(&st_bg, &mode_bg);
+        let res =
+            assistant::chat_with_progress(&env, &lang_bg, &history, &msg_bg, Some(step_tx)).await;
+        let _ = fwd.await;
+        match res {
+            Ok(reply) => {
+                persist_chat_turn(&st_bg.db, &msg_bg, &reply);
+                if let Ok(ev) = Event::default().event("done").json_data(&reply) {
+                    let _ = sse_tx.send(ev).await;
+                }
+            }
+            Err(e) => {
+                if let Ok(ev) = Event::default()
+                    .event("error")
+                    .json_data(json!({ "error": e.to_string() }))
+                {
+                    let _ = sse_tx.send(ev).await;
+                }
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(sse_rx, |mut rx| async move {
+        rx.recv().await.map(|ev| (Ok::<Event, Infallible>(ev), rx))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1949,6 +2061,8 @@ async fn chat_execute(
                     summary: action.kind().to_string(),
                     ok: false,
                     message: e,
+                    verified: None,
+                    verify_note: None,
                 });
                 continue;
             }
@@ -1961,20 +2075,65 @@ async fn chat_execute(
                     Some(&action.target()),
                     None,
                 );
+                let (verified, verify_note) = assistant::verify_action(action, &env, lang).await;
+                if verified != Some(false)
+                    && matches!(
+                        action,
+                        PlannedAction::ContainerAction { .. }
+                            | PlannedAction::DeployTemplate { .. }
+                            | PlannedAction::UpdateStack { .. }
+                            | PlannedAction::RollbackStack { .. }
+                    )
+                {
+                    st.learner.spawn_verify_resolution(
+                        st.db.clone(),
+                        st.docker.clone(),
+                        action.target(),
+                        summary.clone(),
+                    );
+                }
                 results.push(ActionResult {
                     summary,
                     ok: true,
                     message,
+                    verified,
+                    verify_note,
                 });
             }
             Err(e) => results.push(ActionResult {
                 summary,
                 ok: false,
                 message: e.to_string(),
+                verified: Some(false),
+                verify_note: None,
             }),
         }
     }
-    Ok(Json(json!({ "results": results })))
+
+    let final_ctx = assistant::Ctx::load(&env).await;
+    let followups = assistant::followup_suggestions(&body.actions, &results, &final_ctx, lang);
+    let summary_lines: Vec<String> = results
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}: {}",
+                if r.ok { "✓" } else { "✗" },
+                r.summary,
+                r.message
+            )
+        })
+        .collect();
+    let fups_json = serde_json::to_string(&followups).unwrap_or_else(|_| "[]".into());
+    let _ = st.db.append_chat_message(
+        "assistant",
+        &summary_lines.join("\n"),
+        "execute",
+        "[]",
+        "[]",
+        &fups_json,
+    );
+
+    Ok(Json(json!({ "results": results, "followups": followups })))
 }
 
 // ---- knowledge base & self-learning memory ----
@@ -3613,5 +3772,93 @@ mod tests {
         let (status, _, _) =
             send(&app, req("GET", "/api/health").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn chat_history_persistence_redaction_and_sse_stream() {
+        let app = router(test_state());
+        let cookie = login(&app).await;
+
+        // 1. /api/chat persists user + assistant messages with secret redaction & lane info.
+        let (status, _, v) = send(
+            &app,
+            req("POST", "/api/chat")
+                .header(header::COOKIE, cookie.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "message": "cài n8n với mật khẩu password=MySecretPw99",
+                        "lang": "vi"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["lane"], "kb_fast");
+        assert_eq!(v["actions"][0]["risk"], "low");
+
+        let (status, _, hist) = send(
+            &app,
+            req("GET", "/api/chat/history")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let arr = hist.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert!(!arr[0]["content"].as_str().unwrap().contains("MySecretPw99"));
+
+        // 2. /api/chat/stream returns SSE stream with step + done events.
+        let resp = app
+            .clone()
+            .oneshot(
+                req("POST", "/api/chat/stream")
+                    .header(header::COOKIE, cookie.clone())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "message": "danh sach domain",
+                            "lang": "vi"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(ct.contains("text/event-stream"), "unexpected {ct}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("event: step"));
+        assert!(text.contains("event: done"));
+        assert!(text.contains("\"lane\":\"offline_tools\""));
+
+        // 3. DELETE /api/chat/history clears the persistent thread.
+        let (status, _, _) = send(
+            &app,
+            req("DELETE", "/api/chat/history")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, hist2) = send(
+            &app,
+            req("GET", "/api/chat/history")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(hist2.as_array().unwrap().is_empty());
     }
 }

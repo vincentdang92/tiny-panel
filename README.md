@@ -75,7 +75,7 @@ Ask your AI coding agent: *"Check VPS health and deploy this project as a live H
 
 ## Key Features
 
-- **1-Click App Store (18+ Hardened Templates):** WordPress, Ghost, PHP + File Manager, n8n, Node-RED, NocoDB, Uptime Kuma, Vaultwarden, Umami, Stirling-PDF, FileBrowser, Memos, Gitea, PostgreSQL, MariaDB, MongoDB, Redis — auto-generated passwords, small-VPS memory caps, persistent volumes, and optional instant HTTPS domain.
+- **1-Click App Store (21 Hardened Templates):** WordPress, Ghost, PHP + File Manager, n8n, Node-RED, NocoDB, Uptime Kuma, Vaultwarden, Umami, Stirling-PDF, FileBrowser, Memos, Linkding, Gotify, Wallos, Gitea, PostgreSQL, MariaDB, MongoDB, Redis — auto-generated passwords, small-VPS memory caps, persistent volumes, and optional instant HTTPS domain.
 - **Container Security Shield:** Rejects dangerous Compose directives (`privileged: true`, `docker.sock` mounts, host `/etc` binds, unsafe capabilities), enforces `no-new-privileges`, `pids_limit`, `cap_drop: NET_RAW`, internal DB networks, and optional Caddy Basic Auth password lock.
 - **Anti-Stateless Volume Guard:** Inspects container mounts before updates and warns if user data lacks persistent volumes.
 - **Embedded Knowledge Base & Self-Learning Memory (`< 1 ms`, `0 MB` idle):** 18 app playbooks + 40+ Docker/SSL/OOM/DB crash signatures work **100% offline without an LLM API key**, plus SQLite incident memory that learns verified fixes across restarts.

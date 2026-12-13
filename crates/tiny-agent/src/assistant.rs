@@ -268,13 +268,7 @@ fn tr(vi: bool, v: String, e: String) -> String {
 }
 
 fn parse_ram_mb(ram_str: &str) -> Option<u64> {
-    let digits: String = ram_str.chars().filter(|c| c.is_ascii_digit()).collect();
-    let n: u64 = digits.parse().ok()?;
-    if ram_str.to_ascii_uppercase().contains("GB") {
-        Some(n * 1024)
-    } else {
-        Some(n)
-    }
+    stacks::parse_ram_mb(ram_str)
 }
 
 /// Validates an action against live VPS state, assigns its risk tier, and runs Pre-Flight checks.
@@ -597,6 +591,8 @@ pub async fn execute(a: &PlannedAction, env: &Env<'_>, ctx: &Ctx, lang: &str) ->
                     domain: domain.clone(),
                     force_dns: false,
                     lang: Some(lang.to_string()),
+                    // Already pre-flight checked and approved by the user in chat.
+                    force_ram: true,
                 },
             )
             .await?;
@@ -680,17 +676,20 @@ pub async fn execute(a: &PlannedAction, env: &Env<'_>, ctx: &Ctx, lang: &str) ->
             })
         }
         PlannedAction::UpdateStack { stack } => {
-            let res = stacks::pull_and_update_stack(env.data_dir, env.docker, stack).await?;
+            let res = stacks::safe_update_stack(env.data_dir, env.docker, stack).await?;
             Ok(if vi {
                 format!(
-                    "Đã cập nhật stack '{stack}' (healthy: {}, rollback sẵn sàng: {})",
+                    "Đã cập nhật stack '{stack}' (backup: {}, ổn định: {}, tự hoàn tác: {})",
+                    res.backup.as_deref().unwrap_or("-"),
                     if res.healthy { "có" } else { "chưa" },
-                    if res.can_rollback { "có" } else { "không" }
+                    if res.rolled_back { "có" } else { "không" }
                 )
             } else {
                 format!(
-                    "Updated stack '{stack}' (healthy: {}, rollback ready: {})",
-                    res.healthy, res.can_rollback
+                    "Updated stack '{stack}' (backup: {}, healthy: {}, auto-rolled back: {})",
+                    res.backup.as_deref().unwrap_or("-"),
+                    res.healthy,
+                    res.rolled_back
                 )
             })
         }

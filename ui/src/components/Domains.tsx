@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Globe,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -49,6 +50,13 @@ export function Domains({ containers, onModeChanged }: Props) {
   const [lockUser, setLockUser] = useState("admin");
   const [lockPass, setLockPass] = useState("");
   const [savingLock, setSavingLock] = useState(false);
+
+  const [editDomain, setEditDomain] = useState<DomainRecord | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editContainer, setEditContainer] = useState("");
+  const [editPort, setEditPort] = useState("80");
+  const [editForce, setEditForce] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const [panelInfo, setPanelInfo] = useState<PanelDomainResponse | null>(null);
   const [panelDomainInput, setPanelDomainInput] = useState("");
@@ -101,6 +109,41 @@ export function Domains({ containers, onModeChanged }: Props) {
       ui.toast("err", err instanceof ApiErr ? err.message : "Error");
     } finally {
       setSaving(false);
+    }
+  }
+
+  function openEdit(d: DomainRecord) {
+    setEditDomain(d);
+    setEditName(d.domain);
+    setEditContainer(d.container_name);
+    setEditPort(String(d.container_port));
+    setEditForce(false);
+  }
+
+  async function saveEdit(e: Event) {
+    e.preventDefault();
+    if (!editDomain) return;
+    setSavingEdit(true);
+    try {
+      const rec = await api<DomainRecord>(`/api/domains/${encodeURIComponent(editDomain.domain)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          domain: editName.trim(),
+          container: editContainer.trim(),
+          port: Number(editPort),
+          force: editForce,
+        }),
+      });
+      ui.toast(
+        "ok",
+        `${t.domainUpdatedOk}: https://${rec.domain} -> ${rec.container_name}:${rec.container_port}`
+      );
+      setEditDomain(null);
+      load();
+    } catch (err) {
+      ui.toast("err", err instanceof ApiErr ? err.message : "Error");
+    } finally {
+      setSavingEdit(false);
     }
   }
 
@@ -613,6 +656,14 @@ export function Domains({ containers, onModeChanged }: Props) {
                     <div class="inline-flex items-center gap-1">
                       <button
                         type="button"
+                        onClick={() => openEdit(d)}
+                        class="p-1.5 rounded text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                        title={t.editDomainBtn}
+                      >
+                        <Pencil size={14} />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => {
                           setLockDomain(d);
                           setLockUser(d.basic_auth_user ?? "admin");
@@ -642,6 +693,103 @@ export function Domains({ containers, onModeChanged }: Props) {
           </table>
         )}
       </div>
+
+      {editDomain && (
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !savingEdit) setEditDomain(null);
+          }}
+        >
+          <form onSubmit={saveEdit} class="w-full max-w-md tp-card p-5 space-y-4 shadow-2xl">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Pencil size={15} class="text-emerald-400" /> {t.editDomainTitle}
+              </div>
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => setEditDomain(null)}
+                class="text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <p class="text-xs text-zinc-400">{t.editDomainDesc}</p>
+            <div class="space-y-2.5">
+              <div>
+                <label class="block text-xs text-zinc-400 mb-1">{t.domainName}</label>
+                <input
+                  type="text"
+                  required
+                  value={editName}
+                  onInput={(e) => setEditName((e.target as HTMLInputElement).value)}
+                  class="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+              <div class="grid grid-cols-3 gap-2.5">
+                <div class="col-span-2">
+                  <label class="block text-xs text-zinc-400 mb-1">{t.colContainer}</label>
+                  <select
+                    value={editContainer}
+                    onChange={(e) => setEditContainer((e.target as HTMLSelectElement).value)}
+                    class="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  >
+                    {!containers.some((c) => c.name === editDomain.container_name) && (
+                      <option value={editDomain.container_name}>{editDomain.container_name}</option>
+                    )}
+                    {containers.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name} ({c.state})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs text-zinc-400 mb-1">{t.containerPort}</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    required
+                    value={editPort}
+                    onInput={(e) => setEditPort((e.target as HTMLInputElement).value)}
+                    class="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+              {editName.trim().toLowerCase() !== editDomain.domain && (
+                <label class="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editForce}
+                    onChange={(e) => setEditForce((e.target as HTMLInputElement).checked)}
+                    class="accent-emerald-500"
+                  />
+                  {t.skipIpCheck}
+                </label>
+              )}
+            </div>
+            <div class="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => setEditDomain(null)}
+                class="px-3 py-1.5 rounded-xl border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdit || !editContainer}
+                class="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+              >
+                {savingEdit ? t.editDomainSaving : t.editDomainSaveBtn}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {lockDomain && (
         <div

@@ -115,7 +115,11 @@ export function StackDrawer({ stack, onClose, onUpdated, onEditYaml }: Props) {
         { method: "POST" }
       );
       setHasRollback(res.can_rollback);
-      ui.toast(res.healthy ? "ok" : "info", res.healthy ? t.updateHealthyOk : t.updateUnhealthyWarn);
+      if (res.rolled_back) {
+        ui.toast("info", t.updateRolledBack);
+      } else {
+        ui.toast(res.healthy ? "ok" : "info", res.healthy ? t.updateHealthyOk : t.updateUnhealthyWarn);
+      }
       onUpdated();
     } catch (err) {
       ui.toast("err", err instanceof ApiErr ? err.message : "Error");

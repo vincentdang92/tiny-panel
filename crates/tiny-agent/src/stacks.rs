@@ -121,7 +121,7 @@ volumes:
         web: true,
         compose: r#"services:
   ghost:
-    image: ghost:5-alpine
+    image: ghost:6-alpine
     restart: unless-stopped
     mem_limit: 384m
     pids_limit: 200
@@ -230,11 +230,13 @@ volumes:
         desc_en: "Zapier-style workflow automation (add Swap on a 1GB VPS)",
         port: 5678,
         service: "n8n",
-        ram: "384 MB",
+        ram: "512 MB",
         web: true,
+        // Pinned (not :latest) so a major upgrade never lands silently on a 1GB VPS.
+        // Heap is capped below mem_limit so V8 GCs early instead of being OOM-killed.
         compose: r#"services:
   n8n:
-    image: docker.n8n.io/n8nio/n8n:latest
+    image: docker.n8n.io/n8nio/n8n:3.5.6
     restart: unless-stopped
     mem_limit: 384m
     pids_limit: 200
@@ -249,6 +251,10 @@ volumes:
       - TZ=Asia/Ho_Chi_Minh
       - WEBHOOK_URL={{URL}}/
       - N8N_SECURE_COOKIE={{HTTPS}}
+      - NODE_OPTIONS=--max-old-space-size=256
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=168
+      - N8N_DIAGNOSTICS_ENABLED=false
     volumes:
       - n8n_data:/home/node/.n8n
 volumes:
@@ -331,7 +337,7 @@ volumes:
         web: true,
         compose: r#"services:
   uptime-kuma:
-    image: louislam/uptime-kuma:1
+    image: louislam/uptime-kuma:2
     restart: unless-stopped
     mem_limit: 192m
     pids_limit: 200
@@ -706,6 +712,107 @@ volumes:
 "#,
         env: "",
     },
+    TplDef {
+        id: "linkding",
+        name: "Linkding",
+        category: "tools",
+        icon: "🔖",
+        desc_vi: "Quản lý bookmark cá nhân, tìm kiếm nhanh, rất nhẹ (đăng nhập admin, mật khẩu trong .env)",
+        desc_en: "Lightweight personal bookmark manager with fast search (admin login, password in .env)",
+        port: 9090,
+        service: "linkding",
+        ram: "128 MB",
+        web: true,
+        compose: r#"services:
+  linkding:
+    image: sissbruecker/linkding:latest
+    restart: unless-stopped
+    mem_limit: 128m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:{{PORT}}:9090"
+    environment:
+      LD_SUPERUSER_NAME: admin
+      LD_SUPERUSER_PASSWORD: ${LD_PW}
+    volumes:
+      - linkding_data:/etc/linkding/data
+volumes:
+  linkding_data:
+"#,
+        env: "LD_PW={{PW1}}\n",
+    },
+    TplDef {
+        id: "gotify",
+        name: "Gotify",
+        category: "tools",
+        icon: "🔔",
+        desc_vi: "Máy chủ gửi thông báo đẩy tới điện thoại qua API đơn giản (admin, mật khẩu trong .env)",
+        desc_en: "Self-hosted push notification server with a simple API (admin login, password in .env)",
+        port: 80,
+        service: "gotify",
+        ram: "64 MB",
+        web: true,
+        compose: r#"services:
+  gotify:
+    image: gotify/server:latest
+    restart: unless-stopped
+    mem_limit: 64m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:{{PORT}}:80"
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+      GOTIFY_DEFAULTUSER_NAME: admin
+      GOTIFY_DEFAULTUSER_PASS: ${GOTIFY_PW}
+    volumes:
+      - gotify_data:/app/data
+volumes:
+  gotify_data:
+"#,
+        env: "GOTIFY_PW={{PW1}}\n",
+    },
+    TplDef {
+        id: "wallos",
+        name: "Wallos",
+        category: "tools",
+        icon: "💳",
+        desc_vi: "Theo dõi các khoản đăng ký định kỳ (subscription) và chi phí hàng tháng",
+        desc_en: "Track recurring subscriptions and monthly spending",
+        port: 80,
+        service: "wallos",
+        ram: "128 MB",
+        web: true,
+        compose: r#"services:
+  wallos:
+    image: bellamy/wallos:latest
+    restart: unless-stopped
+    mem_limit: 128m
+    pids_limit: 200
+    cap_drop:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:{{PORT}}:80"
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - wallos_db:/var/www/html/db
+      - wallos_logos:/var/www/html/images/uploads/logos
+volumes:
+  wallos_db:
+  wallos_logos:
+"#,
+        env: "",
+    },
 ];
 
 pub fn find_def(id: &str) -> Option<&'static TplDef> {
@@ -824,6 +931,12 @@ pub struct StackUpdateResult {
     pub healthy: bool,
     pub can_rollback: bool,
     pub output: String,
+    /// Pre-update backup archive name (set by [`safe_update_stack`]).
+    #[serde(default)]
+    pub backup: Option<String>,
+    /// True when the new version failed verification and was rolled back.
+    #[serde(default)]
+    pub rolled_back: bool,
 }
 
 pub fn parse_env_items(env_text: &str) -> Vec<StackEnvItem> {
@@ -1198,14 +1311,28 @@ pub async fn pull_and_update_stack(
     }
 
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let healthy = docker
+    let healthy = stack_is_running(docker, &name).await;
+
+    Ok(StackUpdateResult {
+        ok: true,
+        healthy,
+        can_rollback: dir.join("compose.prev.yml").is_file(),
+        output: up_out,
+        backup: None,
+        rolled_back: false,
+    })
+}
+
+/// True when the stack has at least one container and all of them are running.
+async fn stack_is_running(docker: &DockerService, name: &str) -> bool {
+    docker
         .list(false)
         .await
         .map(|list| {
             let mut count = 0usize;
             let mut ok = true;
             for c in list {
-                if c.compose_project.as_deref() == Some(name.as_str()) {
+                if c.compose_project.as_deref() == Some(name) {
                     count += 1;
                     if !c.is_running() {
                         ok = false;
@@ -1214,14 +1341,95 @@ pub async fn pull_and_update_stack(
             }
             count > 0 && ok
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
 
-    Ok(StackUpdateResult {
-        ok: true,
-        healthy,
-        can_rollback: dir.join("compose.prev.yml").is_file(),
-        output: up_out,
-    })
+/// Poll until the stack is running for two consecutive checks, or `timeout` passes.
+async fn wait_stack_running(docker: &DockerService, name: &str, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut streak = 0u8;
+    loop {
+        if stack_is_running(docker, name).await {
+            streak += 1;
+            if streak >= 2 {
+                return true;
+            }
+        } else {
+            streak = 0;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Safe update chain: backup → pull & update → verify → auto-rollback on failure.
+///
+/// - A backup is taken first; if it fails the update is aborted (nothing changed).
+/// - The new version must stay running (two consecutive checks within ~30 s).
+/// - Otherwise the previous compose/images are restored automatically.
+pub async fn safe_update_stack(
+    data_dir: &Path,
+    docker: &DockerService,
+    name: &str,
+) -> Result<StackUpdateResult> {
+    let name = validate_stack_name(name)?;
+    let backup = crate::backup::create_backup(data_dir, docker, &name)
+        .await
+        .map_err(|e| anyhow!("Backup trước khi cập nhật thất bại, đã huỷ cập nhật: {e}"))?;
+
+    let mut res = match pull_and_update_stack(data_dir, docker, &name).await {
+        Ok(r) => r,
+        Err(e) => {
+            // Pull failures leave the old version running; `up` failures may not.
+            if !stack_is_running(docker, &name).await
+                && stack_dir(data_dir, &name)
+                    .map(|d| d.join("compose.prev.yml").is_file())
+                    .unwrap_or(false)
+            {
+                let rb = rollback_stack(data_dir, &name).await;
+                return Err(anyhow!(
+                    "{e}\n\nĐã tự hoàn tác về bản trước ({}). Backup: {}",
+                    if rb.is_ok() {
+                        "thành công"
+                    } else {
+                        "thất bại"
+                    },
+                    backup.filename
+                ));
+            }
+            return Err(e);
+        }
+    };
+    res.backup = Some(backup.filename.clone());
+
+    if !res.healthy {
+        res.healthy = wait_stack_running(docker, &name, Duration::from_secs(30)).await;
+    }
+    if res.healthy {
+        return Ok(res);
+    }
+
+    // New version is not healthy: roll back automatically.
+    let rb = rollback_stack(data_dir, &name).await;
+    res.rolled_back = rb.is_ok();
+    res.healthy = if rb.is_ok() {
+        wait_stack_running(docker, &name, Duration::from_secs(30)).await
+    } else {
+        false
+    };
+    res.output = match rb {
+        Ok(_) => format!(
+            "{}\n\n[tiny] Bản mới không ổn định, đã tự hoàn tác. Backup: {}",
+            res.output, backup.filename
+        ),
+        Err(e) => format!(
+            "{}\n\n[tiny] Bản mới không ổn định và hoàn tác thất bại: {e}. Backup: {}",
+            res.output, backup.filename
+        ),
+    };
+    Ok(res)
 }
 
 pub async fn rollback_stack(data_dir: &Path, name: &str) -> Result<String> {
@@ -1316,6 +1524,72 @@ pub struct QuickDeployRequest {
     pub force_dns: bool,
     #[serde(default)]
     pub lang: Option<String>,
+    /// Deploy even when free RAM is below the template's needs.
+    #[serde(default)]
+    pub force_ram: bool,
+}
+
+/// Parses strings such as `"192 MB"` or `"1 GB"` into megabytes.
+pub fn parse_ram_mb(ram_str: &str) -> Option<u64> {
+    let digits: String = ram_str.chars().filter(|c| c.is_ascii_digit()).collect();
+    let n: u64 = digits.parse().ok()?;
+    if ram_str.to_ascii_uppercase().contains("GB") {
+        Some(n * 1024)
+    } else {
+        Some(n)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RamLevel {
+    Ok,
+    Tight,
+    Low,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RamPreflight {
+    pub level: RamLevel,
+    pub required_mb: u64,
+    pub available_mb: Option<u64>,
+}
+
+/// Compares free RAM with what a catalog app needs (+128 MB headroom for "tight").
+pub fn ram_preflight(def: &TplDef, avail_bytes: Option<u64>) -> RamPreflight {
+    let required_mb = parse_ram_mb(def.ram).unwrap_or(128);
+    let available_mb = avail_bytes.map(|b| b / (1024 * 1024));
+    let level = match available_mb {
+        Some(a) if a < required_mb => RamLevel::Low,
+        Some(a) if a < required_mb + 128 => RamLevel::Tight,
+        _ => RamLevel::Ok,
+    };
+    RamPreflight {
+        level,
+        required_mb,
+        available_mb,
+    }
+}
+
+/// Refuses a deploy that would likely OOM unless `force` is set.
+pub fn enforce_ram(def: &TplDef, avail_bytes: Option<u64>, force: bool, lang: &str) -> Result<()> {
+    let pf = ram_preflight(def, avail_bytes);
+    if pf.level != RamLevel::Low || force {
+        return Ok(());
+    }
+    let avail = pf.available_mb.unwrap_or(0);
+    if lang == "en" {
+        bail!(
+            "Not enough free RAM: ~{avail} MB free, {} needs ~{} MB (OOM risk). Free memory, add Swap, or confirm to deploy anyway.",
+            def.name,
+            pf.required_mb
+        )
+    }
+    bail!(
+        "Không đủ RAM trống: còn ~{avail} MB, {} cần ~{} MB (dễ OOM). Hãy giải phóng bộ nhớ, thêm Swap, hoặc xác nhận để vẫn cài.",
+        def.name,
+        pf.required_mb
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1947,5 +2221,28 @@ mod tests {
         let p = pick_ports(2);
         assert_eq!(p.len(), 2);
         assert_ne!(p[0], p[1]);
+    }
+
+    #[test]
+    fn ram_preflight_levels_and_enforcement() {
+        const MB: u64 = 1024 * 1024;
+        let d = find_def("n8n").unwrap(); // needs 512 MB
+        assert_eq!(parse_ram_mb(d.ram), Some(512));
+        assert_eq!(ram_preflight(d, Some(100 * MB)).level, RamLevel::Low);
+        assert_eq!(ram_preflight(d, Some(600 * MB)).level, RamLevel::Tight);
+        assert_eq!(ram_preflight(d, Some(1024 * MB)).level, RamLevel::Ok);
+        // Unknown RAM never blocks.
+        assert_eq!(ram_preflight(d, None).level, RamLevel::Ok);
+
+        let err = enforce_ram(d, Some(100 * MB), false, "en").unwrap_err();
+        assert!(err.to_string().contains("Not enough free RAM"));
+        assert!(enforce_ram(d, Some(100 * MB), false, "vi")
+            .unwrap_err()
+            .to_string()
+            .contains("Không đủ RAM"));
+        // Force and healthy hosts pass.
+        assert!(enforce_ram(d, Some(100 * MB), true, "en").is_ok());
+        assert!(enforce_ram(d, Some(1024 * MB), false, "en").is_ok());
+        assert!(enforce_ram(d, None, false, "en").is_ok());
     }
 }

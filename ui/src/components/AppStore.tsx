@@ -79,6 +79,7 @@ export function AppStore({
   const [busy, setBusy] = useState(false);
   const [stepIdx, setStepIdx] = useState(0);
   const [err, setErr] = useState<string | null>(null);
+  const [ramConflict, setRamConflict] = useState(false);
   const [result, setResult] = useState<QuickDeployResult | null>(null);
 
   const loadData = () => {
@@ -174,6 +175,7 @@ export function AppStore({
     setDomain("");
     setForceDns(false);
     setErr(null);
+    setRamConflict(false);
     setResult(null);
   }
 
@@ -186,9 +188,14 @@ export function AppStore({
 
   async function submitQuickDeploy(e: Event) {
     e.preventDefault();
+    await runQuickDeploy(false);
+  }
+
+  async function runQuickDeploy(forceRam: boolean) {
     if (!selectedTpl) return;
     setBusy(true);
     setErr(null);
+    setRamConflict(false);
     try {
       const res = await api<QuickDeployResult>("/api/stacks/quick", {
         method: "POST",
@@ -197,6 +204,7 @@ export function AppStore({
           name: stackName.trim() || undefined,
           domain: domain.trim() || undefined,
           force_dns: forceDns,
+          force_ram: forceRam,
           lang,
         }),
       });
@@ -205,6 +213,7 @@ export function AppStore({
       loadData();
       onDeployed();
     } catch (e) {
+      if (e instanceof ApiErr && e.status === 409) setRamConflict(true);
       setErr(e instanceof ApiErr ? e.message : "Error");
     } finally {
       setBusy(false);
@@ -512,6 +521,16 @@ export function AppStore({
                     <pre class="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 whitespace-pre-wrap font-mono">
                       {err}
                     </pre>
+                  )}
+                  {ramConflict && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => runQuickDeploy(true)}
+                      class="w-full rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                    >
+                      {t.installAnywayLowRam}
+                    </button>
                   )}
 
                   <div>

@@ -107,7 +107,7 @@ export interface AuditVerify {
   broken_at?: number;
 }
 
-export type AiProvider = "gemini" | "openai" | "anthropic" | "ollama";
+export type AiProvider = "gemini" | "openai" | "anthropic" | "deepseek" | "ollama";
 
 export interface AiConfigView {
   configured: boolean;
@@ -367,6 +367,8 @@ export interface StackUpdateResult {
   healthy: boolean;
   can_rollback: boolean;
   output: string;
+  backup?: string | null;
+  rolled_back?: boolean;
 }
 
 export interface BackupRecord {

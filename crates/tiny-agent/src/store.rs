@@ -439,6 +439,17 @@ impl Db {
         Ok(())
     }
 
+    /// Changes a domain's name and/or target in place, keeping its basic-auth lock.
+    /// Returns `false` when `old` does not exist.
+    pub fn update_domain(&self, old: &str, new: &str, container: &str, port: u16) -> Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE domains SET domain = ?2, container_name = ?3, container_port = ?4
+             WHERE domain = ?1",
+            params![old, new, container, i64::from(port)],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn delete_domain(&self, domain: &str) -> Result<bool> {
         let n = self
             .lock()
@@ -1032,6 +1043,28 @@ fn migrate(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_domain_renames_and_keeps_lock() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_domain("old.vn", "web", 80).unwrap();
+        db.set_domain_basic_auth("old.vn", Some("admin"), Some("$2a$10$h"))
+            .unwrap();
+
+        assert!(db.update_domain("old.vn", "new.vn", "api", 3000).unwrap());
+        let all = db.list_domains_full().unwrap();
+        assert_eq!(all.len(), 1);
+        let d = &all[0];
+        assert_eq!(d.domain, "new.vn");
+        assert_eq!((d.container_name.as_str(), d.container_port), ("api", 3000));
+        assert_eq!(d.basic_auth_user.as_deref(), Some("admin"));
+        assert_eq!(d.basic_auth_hash.as_deref(), Some("$2a$10$h"));
+
+        assert!(!db.update_domain("missing.vn", "x.vn", "web", 80).unwrap());
+        // Renaming onto an existing domain violates the primary key.
+        db.upsert_domain("taken.vn", "web", 80).unwrap();
+        assert!(db.update_domain("new.vn", "taken.vn", "web", 80).is_err());
+    }
 
     #[test]
     fn migrations_are_idempotent() {

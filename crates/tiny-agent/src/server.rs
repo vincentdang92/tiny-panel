@@ -182,7 +182,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/domains", get(list_domains).post(add_domain))
         .route(
             "/api/domains/{domain}",
-            axum::routing::delete(delete_domain),
+            axum::routing::delete(delete_domain).put(update_domain),
         )
         .route(
             "/api/domains/{domain}/auth",
@@ -1287,6 +1287,58 @@ async fn delete_domain(
 }
 
 #[derive(Debug, Deserialize)]
+struct UpdateDomainRequest {
+    /// New domain name; omitted or empty keeps the current one.
+    #[serde(default)]
+    domain: Option<String>,
+    container: String,
+    port: u16,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn update_domain(
+    State(st): State<AppState>,
+    Path(domain): Path<String>,
+    Json(body): Json<UpdateDomainRequest>,
+) -> Result<Json<DomainRecord>, ApiError> {
+    if st.current_mode() != "standalone" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Chức năng Domain/SSL chỉ khả dụng ở chế độ Standalone",
+        ));
+    }
+    let new_name = body
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&domain);
+    let rec = caddy::update_domain(
+        caddy::DEFAULT_ADMIN_URL,
+        &st.db,
+        &st.docker,
+        &domain,
+        new_name,
+        &body.container,
+        body.port,
+        body.force,
+    )
+    .await
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        "domain_updated",
+        Some(&rec.domain),
+        Some(&format!(
+            "{domain} -> {}:{}",
+            rec.container_name, rec.container_port
+        )),
+    );
+    Ok(Json(rec))
+}
+
+#[derive(Debug, Deserialize)]
 struct ModeUpdateRequest {
     mode: String,
 }
@@ -1586,7 +1638,7 @@ async fn update_stack_images(
     State(st): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<stacks::StackUpdateResult>, ApiError> {
-    let res = stacks::pull_and_update_stack(&st.data_dir, &st.docker, &name)
+    let res = stacks::safe_update_stack(&st.data_dir, &st.docker, &name)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     if res.healthy {
@@ -1597,8 +1649,17 @@ async fn update_stack_images(
             "Cập nhật image Docker mới nhất cho stack",
         );
     }
-    st.db
-        .audit_best_effort(&current_actor(&st), "stack_updated", Some(&name), None);
+    let action = if res.rolled_back {
+        "stack_update_rolled_back"
+    } else {
+        "stack_updated"
+    };
+    st.db.audit_best_effort(
+        &current_actor(&st),
+        action,
+        Some(&name),
+        res.backup.as_deref(),
+    );
     Ok(Json(res))
 }
 
@@ -1868,6 +1929,16 @@ async fn quick_deploy(
 ) -> Result<Json<stacks::QuickDeployResult>, ApiError> {
     let template = body.template.clone();
     let mode = st.current_mode();
+    if let Some(def) = stacks::find_def(&template) {
+        let avail = st.metrics.latest().map(|m| m.mem_available);
+        stacks::enforce_ram(
+            def,
+            avail,
+            body.force_ram,
+            body.lang.as_deref().unwrap_or("vi"),
+        )
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, e.to_string()))?;
+    }
     let res = stacks::quick_deploy(&st.db, &st.docker, &st.data_dir, &mode, body)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -2530,6 +2601,40 @@ pub fn allowed_hosts(bind: SocketAddr, extra: Vec<String>) -> Vec<String> {
     hosts
 }
 
+const CADDY_WATCH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Keeps TinyPanel's routes alive in Caddy. Caddy holds `/load`ed config only in memory, so a
+/// Caddy restart (reboot, apt upgrade) silently drops the HTTPS panel route. Runs once at
+/// startup and then every minute; Standalone mode only (Sidecar never touches 80/443).
+async fn caddy_watchdog(db: Db, docker: DockerService, cli_mode: String) {
+    let mut tick = tokio::time::interval(CADDY_WATCH_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_err: Option<String> = None;
+    loop {
+        tick.tick().await;
+        if commands::effective_mode(&db, &cli_mode) != "standalone" {
+            continue;
+        }
+        match caddy::ensure_synced(caddy::DEFAULT_ADMIN_URL, &db, &docker).await {
+            Ok(state) => {
+                if state == caddy::SyncState::Resynced {
+                    tracing::warn!(
+                        "Caddy lost TinyPanel config (likely restarted); routes re-synced"
+                    );
+                }
+                last_err = None;
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if last_err.as_deref() != Some(msg.as_str()) {
+                    tracing::warn!(error = %msg, "failed to re-sync Caddy routes");
+                    last_err = Some(msg);
+                }
+            }
+        }
+    }
+}
+
 pub async fn serve(opts: ServeOptions) -> Result<()> {
     let bind = opts.bind;
     if !bind.ip().is_loopback() {
@@ -2560,17 +2665,11 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
         Err(e) => tracing::warn!(error = %e, "Docker chưa sẵn sàng, các API container sẽ trả 503"),
     }
     let initial_mode = commands::effective_mode(&db, &opts.mode);
-    if initial_mode == "standalone" {
-        let db_c = db.clone();
-        let dk_c = docker.clone();
-        tokio::spawn(async move {
-            if caddy::is_running(caddy::DEFAULT_ADMIN_URL).await {
-                if let Err(e) = caddy::sync(caddy::DEFAULT_ADMIN_URL, &db_c, &dk_c).await {
-                    tracing::warn!(error = %e, "chưa đồng bộ được route Caddy lúc khởi động");
-                }
-            }
-        });
-    }
+    tokio::spawn(caddy_watchdog(
+        db.clone(),
+        docker.clone(),
+        opts.mode.clone(),
+    ));
     let learner = IncidentTracker::default();
     alerts::spawn_watchers(db.clone(), docker.clone(), store.clone(), learner.clone());
 

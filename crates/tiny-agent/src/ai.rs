@@ -1,5 +1,5 @@
 //! AI Doctor (F6): formats redacted diagnostic context and calls BYOK LLM
-//! providers (Gemini, OpenAI, Anthropic) or local Ollama.
+//! providers (Gemini, OpenAI, Anthropic, DeepSeek) or local Ollama.
 //!
 //! Security:
 //! - Every payload goes through `tiny_core::diagnose::DiagnosticContext` (already
@@ -39,6 +39,7 @@ pub enum Provider {
     Gemini,
     Openai,
     Anthropic,
+    Deepseek,
     Ollama,
 }
 
@@ -48,6 +49,7 @@ impl Provider {
             Self::Gemini => "gemini",
             Self::Openai => "openai",
             Self::Anthropic => "anthropic",
+            Self::Deepseek => "deepseek",
             Self::Ollama => "ollama",
         }
     }
@@ -57,6 +59,7 @@ impl Provider {
             Self::Gemini => "gemini-2.5-flash",
             Self::Openai => "gpt-4o-mini",
             Self::Anthropic => "claude-3-5-haiku-latest",
+            Self::Deepseek => "deepseek-flash",
             Self::Ollama => "llama3.2",
         }
     }
@@ -302,7 +305,19 @@ pub async fn call_llm(cfg: &AiConfig, system: &str, user: &str) -> Result<String
     let client = http_client()?;
     match cfg.provider {
         Provider::Gemini => call_gemini(&client, cfg, system, user).await,
-        Provider::Openai => call_openai(&client, cfg, system, user).await,
+        Provider::Openai => {
+            let base = cfg.base_url.as_deref().unwrap_or("https://api.openai.com");
+            let url = format!("{base}/v1/chat/completions");
+            call_openai_compatible(&client, cfg, &url, "OpenAI", system, user).await
+        }
+        Provider::Deepseek => {
+            let base = cfg
+                .base_url
+                .as_deref()
+                .unwrap_or("https://api.deepseek.com");
+            let url = format!("{base}/chat/completions");
+            call_openai_compatible(&client, cfg, &url, "DeepSeek", system, user).await
+        }
         Provider::Anthropic => call_anthropic(&client, cfg, system, user).await,
         Provider::Ollama => call_ollama(&client, cfg, system, user).await,
     }
@@ -338,14 +353,20 @@ async fn call_gemini(client: &Client, cfg: &AiConfig, system: &str, user: &str) 
         .ok_or_else(|| anyhow!("Gemini trả về dữ liệu không đọc được"))
 }
 
-async fn call_openai(client: &Client, cfg: &AiConfig, system: &str, user: &str) -> Result<String> {
+/// OpenAI Chat Completions wire format, shared by OpenAI and DeepSeek.
+async fn call_openai_compatible(
+    client: &Client,
+    cfg: &AiConfig,
+    url: &str,
+    label: &str,
+    system: &str,
+    user: &str,
+) -> Result<String> {
     let key = cfg
         .api_key
         .as_deref()
         .filter(|k| !k.is_empty())
-        .ok_or_else(|| anyhow!("Thiếu OpenAI API Key"))?;
-    let base = cfg.base_url.as_deref().unwrap_or("https://api.openai.com");
-    let url = format!("{base}/v1/chat/completions");
+        .ok_or_else(|| anyhow!("Thiếu {label} API Key"))?;
     let body = json!({
         "model": cfg.model,
         "temperature": 0.2,
@@ -356,17 +377,17 @@ async fn call_openai(client: &Client, cfg: &AiConfig, system: &str, user: &str) 
         ]
     });
     let resp = client
-        .post(&url)
+        .post(url)
         .bearer_auth(key)
         .json(&body)
         .send()
         .await
-        .context("không kết nối được OpenAI API")?;
-    let v: Value = parse_json_response(resp, "OpenAI").await?;
+        .with_context(|| format!("không kết nối được {label} API"))?;
+    let v: Value = parse_json_response(resp, label).await?;
     v["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.trim().to_string())
-        .ok_or_else(|| anyhow!("OpenAI trả về dữ liệu không đọc được"))
+        .ok_or_else(|| anyhow!("{label} trả về dữ liệu không đọc được"))
 }
 
 async fn call_anthropic(
@@ -512,6 +533,39 @@ mod tests {
         .unwrap();
         assert!(v.configured);
         assert_eq!(v.base_url.as_deref(), Some("http://localhost:11434"));
+    }
+
+    #[test]
+    fn deepseek_provider_roundtrip() {
+        let p: Provider = serde_json::from_str("\"deepseek\"").unwrap();
+        assert_eq!(p, Provider::Deepseek);
+        assert!(p.needs_key());
+        let db = Db::open_in_memory().unwrap();
+        assert!(save_config(
+            &db,
+            AiConfigUpdate {
+                provider: Provider::Deepseek,
+                api_key: None,
+                model: None,
+                base_url: None,
+                consent_given: None,
+            },
+        )
+        .is_err());
+        let v = save_config(
+            &db,
+            AiConfigUpdate {
+                provider: Provider::Deepseek,
+                api_key: Some("sk-deepseek-test-123456".into()),
+                model: None,
+                base_url: None,
+                consent_given: None,
+            },
+        )
+        .unwrap();
+        assert!(v.configured);
+        assert_eq!(v.model, "deepseek-flash");
+        assert_eq!(v.key_preview.as_deref(), Some("sk-d...3456"));
     }
 
     #[test]

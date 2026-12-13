@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use sysinfo::System;
 use tiny_core::format::{human_bytes, human_duration_vi, percent};
 
@@ -485,8 +485,33 @@ pub async fn mcp_setup(data_dir: &Path, mode: &str, scope_str: &str, days: u32) 
     Ok(())
 }
 
-pub fn entrance_cmd(data_dir: &Path, rotate: bool, quiet: bool) -> Result<()> {
+/// Makes sure Caddy actually serves the HTTPS panel route before we hand out a public link
+/// (Caddy drops `/load`ed config on restart). Standalone mode only.
+async fn ensure_panel_route(db: &Db, mode: &str, quiet: bool) -> Result<()> {
+    if effective_mode(db, mode) != "standalone" {
+        return Ok(());
+    }
+    let docker = DockerService::connect();
+    match caddy::ensure_synced(caddy::DEFAULT_ADMIN_URL, db, &docker)
+        .await
+        .context("Không đồng bộ được route HTTPS của panel vào Caddy")?
+    {
+        caddy::SyncState::NotRunning => bail!(
+            "Caddy không chạy (127.0.0.1:2019) nên link HTTPS sẽ không mở được. Chạy `systemctl start caddy && systemctl restart tiny-agent` rồi thử lại, hoặc dùng `tiny tunnel-cmd`."
+        ),
+        caddy::SyncState::Resynced if !quiet => {
+            eprintln!("ℹ️  Caddy đã mất cấu hình TinyPanel (có thể vừa khởi động lại) — đã đồng bộ lại route HTTPS.");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn entrance_cmd(data_dir: &Path, mode: &str, rotate: bool, quiet: bool) -> Result<()> {
     let db = Db::open_in_dir(data_dir)?;
+    if caddy::get_panel_domain(&db)?.is_some() {
+        ensure_panel_route(&db, mode, quiet).await?;
+    }
     let (slug, _) = if rotate {
         let res = caddy::rotate_entrance(&db)?;
         db.audit_best_effort("cli", "entrance_rotated", Some(&res.0), None);
@@ -511,13 +536,19 @@ pub fn entrance_cmd(data_dir: &Path, rotate: bool, quiet: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn onboarding_link_cmd(data_dir: &Path, minutes: u32, quiet: bool) -> Result<()> {
+pub async fn onboarding_link_cmd(
+    data_dir: &Path,
+    mode: &str,
+    minutes: u32,
+    quiet: bool,
+) -> Result<()> {
     let db = Db::open_in_dir(data_dir)?;
     let pd = caddy::get_panel_domain(&db)?.ok_or_else(|| {
         anyhow!(
             "Chưa có HTTPS panel domain. Chạy `sudo tiny panel-domain --auto` trước (cần Caddy đang chạy)."
         )
     })?;
+    ensure_panel_route(&db, mode, quiet).await?;
     let (slug, tok, _exp) = caddy::create_onboarding_token(&db, minutes)?;
     db.audit_best_effort("cli", "onboarding_link_created", Some(&slug), None);
     let url = format!("https://{pd}/{slug}?setup={tok}");

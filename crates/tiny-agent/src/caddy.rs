@@ -218,6 +218,62 @@ pub async fn sync(admin_url: &str, db: &Db, docker: &DockerService) -> Result<()
     Ok(())
 }
 
+/// Outcome of [`ensure_synced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncState {
+    /// Caddy Admin API is unreachable.
+    NotRunning,
+    /// No panel domain and no container domains: Caddy is left untouched.
+    NothingToSync,
+    /// Caddy already serves TinyPanel's config.
+    InSync,
+    /// TinyPanel's config was missing (e.g. Caddy restarted from its Caddyfile) and was pushed again.
+    Resynced,
+}
+
+/// Returns `true` when Caddy's live config contains TinyPanel's `tinypanel` server and,
+/// if `panel_domain` is set, a route matching that host.
+pub fn config_has_tinypanel(cfg: &Value, panel_domain: Option<&str>) -> bool {
+    let Some(srv) = cfg.pointer("/apps/http/servers/tinypanel") else {
+        return false;
+    };
+    let Some(pd) = panel_domain else {
+        return true;
+    };
+    srv.get("routes")
+        .and_then(Value::as_array)
+        .is_some_and(|routes| {
+            routes.iter().any(|r| {
+                r.pointer("/match/0/host")
+                    .and_then(Value::as_array)
+                    .is_some_and(|hosts| hosts.iter().any(|h| h.as_str() == Some(pd)))
+            })
+        })
+}
+
+/// Caddy keeps `/load`ed config only in memory: after a restart it falls back to its
+/// Caddyfile and TinyPanel's routes (incl. HTTPS panel on :443) disappear. This checks the
+/// live config and re-pushes it when TinyPanel's routes are missing.
+pub async fn ensure_synced(admin_url: &str, db: &Db, docker: &DockerService) -> Result<SyncState> {
+    let panel_domain = get_panel_domain(db)?;
+    if panel_domain.is_none() && db.list_domains_full()?.is_empty() {
+        return Ok(SyncState::NothingToSync);
+    }
+    let c = client()?;
+    let Ok(resp) = c.get(format!("{admin_url}/config/")).send().await else {
+        return Ok(SyncState::NotRunning);
+    };
+    if !resp.status().is_success() {
+        return Ok(SyncState::NotRunning);
+    }
+    let cfg: Value = resp.json().await.unwrap_or(Value::Null);
+    if config_has_tinypanel(&cfg, panel_domain.as_deref()) {
+        return Ok(SyncState::InSync);
+    }
+    sync(admin_url, db, docker).await?;
+    Ok(SyncState::Resynced)
+}
+
 pub fn route_json(domain: &str, upstream: &str, basic_auth: Option<(&str, &str)>) -> Value {
     let mut handlers: Vec<Value> = vec![json!({
         "handler": "headers",
@@ -362,6 +418,58 @@ pub async fn add_domain(
         created_at: crate::store::now_unix(),
         basic_auth_user: None,
     })
+}
+
+/// Edits an existing container domain: rename it and/or point it at another container/port.
+/// The basic-auth lock is kept. DNS is checked only when the name changes. If Caddy rejects
+/// the new config, the database row is restored before returning the error.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_domain(
+    admin_url: &str,
+    db: &Db,
+    docker: &DockerService,
+    raw_old: &str,
+    raw_new: &str,
+    container: &str,
+    port: u16,
+    force_dns: bool,
+) -> Result<DomainRecord> {
+    let old = validate_domain(raw_old)?;
+    let new = validate_domain(raw_new)?;
+    if port == 0 {
+        bail!("Port phải từ 1 đến 65535");
+    }
+    let container = container.trim();
+    if container.is_empty() {
+        bail!("Vui lòng chọn container");
+    }
+    let all = db.list_domains_full()?;
+    let prev = all
+        .iter()
+        .find(|d| d.domain == old)
+        .ok_or_else(|| anyhow!("Không tìm thấy domain '{old}'"))?;
+    if new != old {
+        if get_panel_domain(db)?.as_deref() == Some(new.as_str()) {
+            bail!("Domain '{new}' đang được dùng cho bảng điều khiển TinyPanel");
+        }
+        if all.iter().any(|d| d.domain == new) {
+            bail!("Domain '{new}' đã tồn tại");
+        }
+        check_dns(&new, force_dns).await?;
+    }
+    let _ = docker.resolve_upstream(container, port).await?;
+
+    db.update_domain(&old, &new, container, port)?;
+    if is_running(admin_url).await {
+        if let Err(e) = sync(admin_url, db, docker).await {
+            let _ = db.update_domain(&new, &old, &prev.container_name, prev.container_port);
+            return Err(e);
+        }
+    }
+    db.list_domains()?
+        .into_iter()
+        .find(|d| d.domain == new)
+        .ok_or_else(|| anyhow!("Không đọc lại được domain '{new}'"))
 }
 
 pub async fn update_domain_auth(
@@ -569,6 +677,30 @@ mod tests {
         ] {
             assert!(validate_domain(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn detects_missing_tinypanel_config() {
+        let pd = "tp-7f69ecdc.103-170-122-177.sslip.io";
+        // Default Debian Caddyfile after a Caddy restart: TinyPanel routes are gone.
+        let default_caddyfile = json!({"apps":{"http":{"servers":{"srv0":{"listen":[":80"],
+            "routes":[{"handle":[{"handler":"vars","root":"/usr/share/caddy"},
+            {"handler":"file_server","hide":["/etc/caddy/Caddyfile"]}]}]}}}}});
+        assert!(!config_has_tinypanel(&default_caddyfile, Some(pd)));
+        assert!(!config_has_tinypanel(&default_caddyfile, None));
+        assert!(!config_has_tinypanel(&Value::Null, Some(pd)));
+
+        let ours = config_json(vec![panel_route_json(pd, "127.0.0.1:7878")]);
+        assert!(config_has_tinypanel(&ours, Some(pd)));
+        assert!(config_has_tinypanel(&ours, None));
+        assert!(!config_has_tinypanel(
+            &ours,
+            Some("tp-other.1-1-1-1.sslip.io")
+        ));
+
+        let no_panel = config_json(vec![route_json("app.vn", "127.0.0.1:3000", None)]);
+        assert!(!config_has_tinypanel(&no_panel, Some(pd)));
+        assert!(config_has_tinypanel(&no_panel, None));
     }
 
     #[test]

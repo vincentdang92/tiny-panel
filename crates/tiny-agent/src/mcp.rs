@@ -201,7 +201,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "tiny_list_templates",
         scope: TokenScope::Read,
-        description: "List the 18 1-click app templates with RAM requirements and post-install Playbooks.",
+        description: "List the 21 1-click app templates with RAM requirements and post-install Playbooks.",
         schema: s_templates,
     },
     ToolSpec {
@@ -231,7 +231,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "tiny_quick_deploy",
         scope: TokenScope::Deploy,
-        description: "Deploy any of the 18 catalog apps in one step with optional automatic Caddy HTTPS domain.",
+        description: "Deploy any of the 21 catalog apps in one step with optional automatic Caddy HTTPS domain.",
         schema: s_quick_deploy,
     },
     ToolSpec {
@@ -492,7 +492,21 @@ async fn call_tool_inner(ctx: &McpContext, name: &str, args: Value) -> Result<St
                 domain: args["domain"].as_str().map(str::to_string),
                 force_dns: args["force_dns"].as_bool().unwrap_or(false),
                 lang: args["lang"].as_str().map(str::to_string),
+                force_ram: args["force_ram"].as_bool().unwrap_or(false),
             };
+            if let Some(def) = stacks::find_def(&req.template) {
+                let avail = ctx
+                    .metrics
+                    .as_ref()
+                    .and_then(|m| m.latest())
+                    .map(|m| m.mem_available);
+                stacks::enforce_ram(
+                    def,
+                    avail,
+                    req.force_ram,
+                    req.lang.as_deref().unwrap_or("vi"),
+                )?;
+            }
             stacks::quick_deploy(&ctx.db, &ctx.docker, &ctx.data_dir, &ctx.mode, req)
                 .await
                 .map(|r| {

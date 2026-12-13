@@ -108,9 +108,11 @@ async fn main() -> Result<()> {
         Command::McpSetup { scope, days } => {
             commands::mcp_setup(&cli.data_dir, &cli.mode, &scope, days).await
         }
-        Command::Entrance { rotate, quiet } => commands::entrance_cmd(&cli.data_dir, rotate, quiet),
+        Command::Entrance { rotate, quiet } => {
+            commands::entrance_cmd(&cli.data_dir, &cli.mode, rotate, quiet).await
+        }
         Command::OnboardingLink { minutes, quiet } => {
-            commands::onboarding_link_cmd(&cli.data_dir, minutes, quiet)
+            commands::onboarding_link_cmd(&cli.data_dir, &cli.mode, minutes, quiet).await
         }
         Command::TunnelCmd => commands::tunnel_cmd().await,
         Command::Uninstall => not_yet("uninstall", "F1"),

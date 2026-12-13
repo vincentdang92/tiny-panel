@@ -58,7 +58,13 @@ export function AiSettings() {
       id: "openai",
       label: lang === "en" ? "OpenAI (or OpenAI-compatible)" : "OpenAI (hoặc tương thích OpenAI)",
       defaultModel: "gpt-4o-mini",
-      hint: lang === "en" ? "Works with OpenRouter, DeepSeek, Groq via Base URL" : "Có thể đổi Base URL sang OpenRouter, DeepSeek, Groq…",
+      hint: lang === "en" ? "Works with OpenRouter, Groq via Base URL" : "Có thể đổi Base URL sang OpenRouter, Groq…",
+    },
+    {
+      id: "deepseek",
+      label: lang === "en" ? "DeepSeek (low cost)" : "DeepSeek (giá rẻ)",
+      defaultModel: "deepseek-flash",
+      hint: "platform.deepseek.com/api_keys",
     },
     {
       id: "anthropic",

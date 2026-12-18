@@ -14,6 +14,7 @@ mod learn;
 mod mcp;
 mod metrics;
 mod server;
+mod sitewatch;
 mod stacks;
 mod store;
 mod ui;

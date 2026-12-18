@@ -1123,6 +1123,7 @@ async fn list_domains(State(st): State<AppState>) -> Result<Json<Value>, ApiErro
         "mode": st.current_mode(),
         "caddy_running": caddy_running,
         "domains": domains,
+        "health": crate::sitewatch::load_health(&st.db),
     })))
 }
 
@@ -2672,6 +2673,7 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
     ));
     let learner = IncidentTracker::default();
     alerts::spawn_watchers(db.clone(), docker.clone(), store.clone(), learner.clone());
+    crate::sitewatch::spawn(db.clone(), opts.mode.clone());
 
     let state = AppState {
         metrics: store,

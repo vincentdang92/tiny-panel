@@ -197,6 +197,17 @@ export interface DomainsResponse {
   mode: string;
   caddy_running: boolean;
   domains: DomainRecord[];
+  health?: Record<string, SiteHealth>;
+}
+
+/** Last site-watch probe for a domain (checked every minute, Standalone only). */
+export interface SiteHealth {
+  ok: boolean;
+  status: number | null;
+  error: string | null;
+  cert_expires_at: number | null;
+  checked_at: number;
+  down_since: number | null;
 }
 
 export type AppCategory = "website" | "automation" | "tools" | "dev" | "database";

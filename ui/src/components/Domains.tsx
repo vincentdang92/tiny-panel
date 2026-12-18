@@ -22,6 +22,7 @@ import {
   type DomainRecord,
   type DomainsResponse,
   type PanelDomainResponse,
+  type SiteHealth,
 } from "../api";
 import { BRAND } from "../config";
 import { useT } from "../i18n";
@@ -30,6 +31,63 @@ import { useUi } from "./UiKit";
 interface Props {
   containers: ContainerView[];
   onModeChanged?: () => void;
+}
+
+function shortDuration(secs: number, lang: string): string {
+  const s = Math.max(0, Math.floor(secs));
+  const vi = lang !== "en";
+  if (s < 60) return vi ? `${s} giây` : `${s}s`;
+  if (s < 3600) return vi ? `${Math.floor(s / 60)} phút` : `${Math.floor(s / 60)}m`;
+  if (s < 86400) return vi ? `${Math.floor(s / 3600)} giờ` : `${Math.floor(s / 3600)}h`;
+  return vi ? `${Math.floor(s / 86400)} ngày` : `${Math.floor(s / 86400)}d`;
+}
+
+function SiteBadge({ health }: { health?: SiteHealth }) {
+  const { lang, t } = useT();
+  if (!health) {
+    return (
+      <span class="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border border-zinc-700 text-zinc-500">
+        <span class="w-1.5 h-1.5 rounded-full bg-zinc-600" />
+        {t.siteUnchecked}
+      </span>
+    );
+  }
+  const now = Date.now() / 1000;
+  const certDays =
+    health.cert_expires_at != null ? Math.floor((health.cert_expires_at - now) / 86400) : null;
+  const checked = t.siteCheckedAgo.replace("{t}", shortDuration(now - health.checked_at, lang));
+  return (
+    <span class="inline-flex flex-wrap items-center gap-1.5">
+      <span
+        title={health.error ? `${health.error} · ${checked}` : checked}
+        class={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border ${
+          health.ok
+            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+            : "border-rose-500/35 bg-rose-500/10 text-rose-300"
+        }`}
+      >
+        <span class={`w-1.5 h-1.5 rounded-full ${health.ok ? "bg-emerald-400" : "bg-rose-400"}`} />
+        {health.ok ? t.siteUp : t.siteDown}
+        {!health.ok && health.down_since != null && (
+          <> · {t.siteDownFor.replace("{t}", shortDuration(now - health.down_since, lang))}</>
+        )}
+      </span>
+      {certDays != null && (
+        <span
+          class={`text-[10px] px-1.5 py-0.5 rounded border ${
+            certDays <= 14
+              ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
+              : "border-zinc-700 text-zinc-400"
+          }`}
+        >
+          {t.siteCertDays.replace("{n}", String(certDays))}
+        </span>
+      )}
+      {!health.ok && health.error && (
+        <span class="basis-full text-[10px] text-rose-300/90 leading-snug">{health.error}</span>
+      )}
+    </span>
+  );
 }
 
 export function Domains({ containers, onModeChanged }: Props) {
@@ -72,7 +130,16 @@ export function Domains({ containers, onModeChanged }: Props) {
       .catch(() => {});
   };
 
-  useEffect(load, []);
+  useEffect(() => {
+    load();
+    // Site health is re-checked every minute by the agent.
+    const id = window.setInterval(() => {
+      api<DomainsResponse>("/api/domains")
+        .then(setData)
+        .catch(() => {});
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     if (!container && containers.length > 0) {
@@ -452,6 +519,7 @@ export function Domains({ containers, onModeChanged }: Props) {
                 {panelInfo.entrance_url ?? `https://${panelInfo.panel_domain}`}
                 <ExternalLink size={12} />
               </a>
+              <SiteBadge health={data?.health?.[panelInfo.panel_domain]} />
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <button
@@ -648,6 +716,9 @@ export function Domains({ containers, onModeChanged }: Props) {
                         </span>
                       )}
                     </div>
+                    <div class="mt-1">
+                      <SiteBadge health={data.health?.[d.domain]} />
+                    </div>
                   </td>
                   <td class="py-2.5 px-3 font-mono text-zinc-300">
                     {d.container_name}:{d.container_port}
@@ -693,6 +764,7 @@ export function Domains({ containers, onModeChanged }: Props) {
           </table>
         )}
       </div>
+      <p class="text-[11px] text-zinc-500 leading-relaxed">{t.siteWatchNote}</p>
 
       {editDomain && (
         <div

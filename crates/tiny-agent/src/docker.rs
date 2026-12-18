@@ -85,6 +85,20 @@ impl From<bollard::errors::Error> for DockerError {
 
 /// Container names/IDs are passed into Docker API URLs: allow only
 /// `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`.
+pub const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+
+/// Decides whether a volume belongs to `stack`. The Compose project label is authoritative:
+/// a name prefix alone would let stack `app` claim `app_2_data` of stack `app_2`.
+/// The `<stack>_` prefix is only trusted for volumes without any project label.
+pub fn volume_belongs_to_stack(name: &str, project: Option<&str>, stack: &str) -> bool {
+    match project {
+        Some(p) => p == stack,
+        None => name
+            .strip_prefix(stack)
+            .is_some_and(|rest| rest.starts_with('_') && rest.len() > 1),
+    }
+}
+
 pub fn validate_ref(r: &str) -> Result<(), DockerError> {
     let mut chars = r.chars();
     let ok = r.len() <= 128
@@ -798,28 +812,37 @@ impl DockerService {
 
     /// Lists Docker volumes belonging to a compose stack (`com.docker.compose.project` label
     /// or `<stack>_` prefix), returning validated volume names.
-    pub async fn stack_volumes(&self, stack: &str) -> Result<Vec<String>, DockerError> {
+    /// Every volume on the host with its Compose project label (if any).
+    pub async fn volume_projects(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Option<String>>, DockerError> {
         let resp = self
             .client()?
             .list_volumes(None::<ListVolumesOptions>)
             .await?;
-        let prefix = format!("{stack}_");
-        let mut vols = Vec::new();
-        for v in resp.volumes.unwrap_or_default() {
-            let name = v.name;
-            if validate_ref(&name).is_err() {
-                continue;
-            }
-            let by_label = v
-                .labels
-                .get("com.docker.compose.project")
-                .is_some_and(|p| p == stack);
-            if by_label || name.starts_with(&prefix) {
-                vols.push(name);
-            }
-        }
+        Ok(resp
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| {
+                let project = v.labels.get(COMPOSE_PROJECT_LABEL).cloned();
+                (v.name, project)
+            })
+            .collect())
+    }
+
+    pub async fn stack_volumes(&self, stack: &str) -> Result<Vec<String>, DockerError> {
+        let mut vols: Vec<String> = self
+            .volume_projects()
+            .await?
+            .into_iter()
+            .filter(|(name, project)| {
+                validate_ref(name).is_ok()
+                    && volume_belongs_to_stack(name, project.as_deref(), stack)
+            })
+            .map(|(name, _)| name)
+            .collect();
         vols.sort();
-        vols.dedup();
         Ok(vols)
     }
 
@@ -884,6 +907,21 @@ mod tests {
     use super::*;
     use bollard::models::{ContainerConfig, ContainerState, HostConfig};
     use std::collections::HashMap;
+
+    #[test]
+    fn volume_ownership_uses_compose_label() {
+        // Labelled: only the project label counts, never the name prefix.
+        assert!(volume_belongs_to_stack("app_data", Some("app"), "app"));
+        assert!(!volume_belongs_to_stack("app_2_data", Some("app_2"), "app"));
+        assert!(!volume_belongs_to_stack("app_data", Some("other"), "app"));
+        assert!(volume_belongs_to_stack("custom-name", Some("app"), "app"));
+        // Unlabelled (or not created yet): fall back to the `<stack>_` prefix.
+        assert!(volume_belongs_to_stack("app_data", None, "app"));
+        assert!(!volume_belongs_to_stack("app", None, "app"));
+        assert!(!volume_belongs_to_stack("app_", None, "app"));
+        assert!(!volume_belongs_to_stack("apple_data", None, "app"));
+        assert!(!volume_belongs_to_stack("postgres_data", None, "app"));
+    }
 
     #[test]
     fn refs() {

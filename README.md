@@ -25,7 +25,7 @@ flowchart LR
   AGENT -- "Docker Socket\n(Security Shield + Rollback)" --> APPS["Hardened Containers\n(WordPress, n8n, Node, Python...)"]
 ```
 
-| Capability | **TinyPanel (`v0.8.0`)** | Coolify | Dokploy | Portainer |
+| Capability | **TinyPanel (`v0.8.1`)** | Coolify | Dokploy | Portainer |
 |---|---|---|---|---|
 | **Idle Memory Footprint** | **~5 MB RAM** | 2 GB+ recommended | 2 GB+ recommended | ~150–300 MB |
 | **Native AI Agent MCP Server** | **Built-in (`0 MB` extra)** | External / third-party | External / third-party | No |

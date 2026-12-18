@@ -30,7 +30,7 @@ curl -fsSL https://github.com/vincentdang92/tiny-panel/releases/latest/download/
 | Tuỳ chọn | Lệnh |
 |---|---|
 | Cài kèm Docker (khi chạy Sidecar) | `curl -fsSL …/install.sh \| sudo sh -s -- --sidecar --with-docker` |
-| Cài phiên bản cụ thể | `… \| sudo sh -s -- --version v0.8.0` |
+| Cài phiên bản cụ thể | `… \| sudo sh -s -- --version v0.8.1` |
 | Nâng cấp (giữ nguyên dữ liệu) | Chạy lại lệnh cài |
 | Gỡ cài (giữ dữ liệu / xoá sạch) | `… \| sudo sh -s -- --uninstall [--purge]` |
 

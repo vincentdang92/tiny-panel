@@ -195,7 +195,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "tiny_vps_status",
         scope: TokenScope::Read,
-        description: "Inspect live VPS CPU, RAM, Disk, mode (standalone/sidecar), containers, stacks, and attached HTTPS domains.",
+        description: "Inspect live VPS CPU, RAM, Disk, mode (standalone/sidecar), containers, stacks, attached HTTPS domains, and per-domain site health (HTTP errors, downtime, TLS certificate expiry; checked every minute).",
         schema: s_vps_status,
     },
     ToolSpec {
@@ -308,6 +308,7 @@ async fn status_payload(ctx: &McpContext) -> Result<Value> {
         "containers": containers,
         "stacks": stacks,
         "domains": domains,
+        "site_health": crate::sitewatch::load_health(&ctx.db),
     }))
 }
 

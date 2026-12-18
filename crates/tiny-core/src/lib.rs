@@ -10,6 +10,7 @@ pub mod format;
 pub mod kb;
 pub mod prompt;
 pub mod redact;
+pub mod x509;
 
 /// Crate version, exposed for `tiny version` and the health endpoint.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

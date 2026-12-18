@@ -1768,7 +1768,7 @@ async fn restore_backup(
     State(st): State<AppState>,
     Path((stack, filename)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let output = backup::restore_backup(&st.data_dir, &stack, &filename)
+    let output = backup::restore_backup(&st.data_dir, &st.docker, &stack, &filename)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     st.db.audit_best_effort(
@@ -1858,7 +1858,7 @@ async fn upload_backup(
 
     let mut restore_output: Option<String> = None;
     if q.restore {
-        let out = backup::restore_backup(&st.data_dir, &stack, &filename)
+        let out = backup::restore_backup(&st.data_dir, &st.docker, &stack, &filename)
             .await
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         restore_output = Some(out);

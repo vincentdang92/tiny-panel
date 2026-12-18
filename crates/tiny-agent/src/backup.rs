@@ -214,7 +214,11 @@ async fn create_backup_inner(
         set_mode(&env_dst, 0o600).ok();
     }
 
-    let volumes = docker.stack_volumes(stack).await.unwrap_or_default();
+    // Never fall back to "no volumes": that would report success for a backup without data.
+    let volumes = docker
+        .stack_volumes(stack)
+        .await
+        .map_err(|e| anyhow!("Không đọc được danh sách volume của stack '{stack}': {e}"))?;
     if !volumes.is_empty() {
         let paused = docker.pause_stack(stack).await;
         let dump_res = dump_volumes(&work_dir.join("volumes"), &volumes).await;
@@ -293,7 +297,12 @@ pub async fn verify_archive_safe(archive: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn restore_backup(data_dir: &Path, stack: &str, filename: &str) -> Result<String> {
+pub async fn restore_backup(
+    data_dir: &Path,
+    docker: &DockerService,
+    stack: &str,
+    filename: &str,
+) -> Result<String> {
     let stack = stacks::validate_stack_name(stack)?;
     let archive = backup_file_path(data_dir, &stack, filename)?;
     if !archive.is_file() {
@@ -307,13 +316,14 @@ pub async fn restore_backup(data_dir: &Path, stack: &str, filename: &str) -> Res
     std::fs::create_dir_all(&work_dir)?;
     set_mode(&work_dir, 0o700).ok();
 
-    let res = restore_backup_inner(data_dir, &stack, &archive, &work_dir).await;
+    let res = restore_backup_inner(data_dir, docker, &stack, &archive, &work_dir).await;
     let _ = std::fs::remove_dir_all(&work_dir);
     res
 }
 
 async fn restore_backup_inner(
     data_dir: &Path,
+    docker: &DockerService,
     stack: &str,
     archive: &Path,
     work_dir: &Path,
@@ -356,6 +366,35 @@ async fn restore_backup_inner(
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
 
+    // Decide which volumes to restore BEFORE stopping anything. Volume names come from the
+    // archive (possibly uploaded), so each must belong to this stack: never overwrite another
+    // stack's volume.
+    let vols_dir = work_dir.join("volumes");
+    let mut restore_vols: Vec<(String, String)> = Vec::new();
+    if vols_dir.is_dir() {
+        let existing = docker
+            .volume_projects()
+            .await
+            .map_err(|e| anyhow!("Không đọc được danh sách volume: {e}"))?;
+        for entry in std::fs::read_dir(&vols_dir)? {
+            let fname = entry?.file_name().to_string_lossy().into_owned();
+            if validate_archive_name(&fname).is_err() {
+                continue;
+            }
+            let vol = fname.trim_end_matches(".tar.gz").to_string();
+            if crate::docker::validate_ref(&vol).is_err() {
+                continue;
+            }
+            let project = existing.get(&vol).cloned().flatten();
+            if !crate::docker::volume_belongs_to_stack(&vol, project.as_deref(), stack) {
+                bail!(
+                    "Chặn khôi phục: volume '{vol}' trong file backup không thuộc stack '{stack}'"
+                );
+            }
+            restore_vols.push((vol, fname));
+        }
+    }
+
     // Stop current stack cleanly (without -v) before restoring volumes.
     if stacks::stack_exists(data_dir, stack) {
         let dir = stacks::stack_dir_for(data_dir, stack)?;
@@ -366,18 +405,9 @@ async fn restore_backup_inner(
             .await;
     }
 
-    let vols_dir = work_dir.join("volumes");
-    if vols_dir.is_dir() {
-        for entry in std::fs::read_dir(&vols_dir)? {
-            let entry = entry?;
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            if validate_archive_name(&fname).is_err() {
-                continue;
-            }
-            let vol = fname.trim_end_matches(".tar.gz");
-            if crate::docker::validate_ref(vol).is_err() {
-                continue;
-            }
+    {
+        for (vol, fname) in &restore_vols {
+            let vol = vol.as_str();
             let _ = Command::new("docker")
                 .args(["volume", "create", vol])
                 .output()

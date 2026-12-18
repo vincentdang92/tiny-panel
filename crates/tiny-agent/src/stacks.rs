@@ -170,7 +170,7 @@ volumes:
     volumes:
       - site_files:/var/www/html
   files:
-    image: filebrowser/filebrowser:latest
+    image: filebrowser/filebrowser:v2
     restart: unless-stopped
     mem_limit: 64m
     pids_limit: 200
@@ -275,7 +275,7 @@ volumes:
         web: true,
         compose: r#"services:
   node-red:
-    image: nodered/node-red:latest
+    image: nodered/node-red:5
     restart: unless-stopped
     mem_limit: 256m
     pids_limit: 200
@@ -307,7 +307,7 @@ volumes:
         web: true,
         compose: r#"services:
   nocodb:
-    image: nocodb/nocodb:latest
+    image: nocodb/nocodb:2026.11.0
     restart: unless-stopped
     mem_limit: 384m
     pids_limit: 200
@@ -367,7 +367,7 @@ volumes:
         web: true,
         compose: r#"services:
   vaultwarden:
-    image: vaultwarden/server:latest
+    image: vaultwarden/server:1.37.5
     restart: unless-stopped
     mem_limit: 64m
     pids_limit: 200
@@ -424,7 +424,7 @@ volumes:
       timeout: 5s
       retries: 10
   umami:
-    image: ghcr.io/umami-software/umami:postgresql-latest
+    image: ghcr.io/umami-software/umami:3.5.1
     restart: unless-stopped
     mem_limit: 384m
     pids_limit: 200
@@ -466,7 +466,7 @@ volumes:
         web: true,
         compose: r#"services:
   stirling-pdf:
-    image: stirlingtools/stirling-pdf:latest-ultra-lite
+    image: stirlingtools/stirling-pdf:3.6.1-ultra-lite
     restart: unless-stopped
     mem_limit: 512m
     pids_limit: 200
@@ -499,7 +499,7 @@ volumes:
         web: true,
         compose: r#"services:
   filebrowser:
-    image: filebrowser/filebrowser:latest
+    image: filebrowser/filebrowser:v2
     restart: unless-stopped
     mem_limit: 64m
     pids_limit: 200
@@ -533,7 +533,7 @@ volumes:
         web: true,
         compose: r#"services:
   memos:
-    image: neosmemo/memos:stable
+    image: neosmemo/memos:26.11.3
     restart: unless-stopped
     mem_limit: 128m
     pids_limit: 200
@@ -725,7 +725,7 @@ volumes:
         web: true,
         compose: r#"services:
   linkding:
-    image: sissbruecker/linkding:latest
+    image: sissbruecker/linkding:1.47.0
     restart: unless-stopped
     mem_limit: 128m
     pids_limit: 200
@@ -758,7 +758,7 @@ volumes:
         web: true,
         compose: r#"services:
   gotify:
-    image: gotify/server:latest
+    image: gotify/server:3
     restart: unless-stopped
     mem_limit: 64m
     pids_limit: 200
@@ -792,7 +792,7 @@ volumes:
         web: true,
         compose: r#"services:
   wallos:
-    image: bellamy/wallos:latest
+    image: bellamy/wallos:6.2.0
     restart: unless-stopped
     mem_limit: 128m
     pids_limit: 200
@@ -2185,6 +2185,27 @@ mod tests {
             );
             assert_eq!(d.web, !(d.category == "database"), "{}", d.id);
             assert!(validate_stack_name(d.id).is_ok(), "{}", d.id);
+        }
+    }
+
+    #[test]
+    fn catalog_images_are_pinned() {
+        for d in DEFS {
+            for image in d
+                .compose
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("image: "))
+            {
+                let tag = image.rsplit_once(':').map_or("", |(_, t)| t);
+                assert!(
+                    !tag.is_empty()
+                        && !tag.contains('/')
+                        && !tag.contains("latest")
+                        && !tag.contains("stable"),
+                    "{}: floating image tag '{image}'",
+                    d.id
+                );
+            }
         }
     }
 
